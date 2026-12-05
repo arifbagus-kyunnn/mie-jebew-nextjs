@@ -3,10 +3,11 @@ import { NextResponse } from 'next/server';
 export async function GET(request) {
     try {
         const { searchParams } = new URL(request.url);
-        const action = searchParams.get('action') || 'getMenu';
-        const pin = searchParams.get('pin') || '';
+        const queryString = searchParams.toString();
 
-        const response = await fetch(`${process.env.GOOGLE_SCRIPT_URL}?action=${action}&pin=${pin}`);
+        const response = await fetch(`${process.env.GOOGLE_SCRIPT_URL}?${queryString}`, {
+            cache: 'no-store'
+        });
         const data = await response.json();
 
         return NextResponse.json(data);
@@ -21,9 +22,12 @@ export async function POST(request) {
 
         const response = await fetch(process.env.GOOGLE_SCRIPT_URL, {
             method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
             body: JSON.stringify(body),
+            redirect: 'follow',
+            cache: 'no-store'
         });
-        
+
         const data = await response.json();
         return NextResponse.json(data);
     } catch (error) {

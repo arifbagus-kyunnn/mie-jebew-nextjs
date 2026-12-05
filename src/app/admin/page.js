@@ -1,5 +1,48 @@
 "use client";
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
+
+const STATUS_KIRIM_META = {
+    DIPROSES: { label: '🍳 DIPROSES', cls: 'bg-white text-bvblack' },
+    DIKEMAS: { label: '📦 DIKEMAS', cls: 'bg-bvyellow text-bvblack' },
+    DIKIRIM: { label: '🛵 DIKIRIM KURIR', cls: 'bg-blue-400 text-white' },
+    SELESAI: { label: '✅ SELESAI', cls: 'bg-bvblack text-bvyellow' }
+};
+
+const normalizeStatusBayar = (raw) => {
+    const val = String(raw || 'BERHASIL').trim().toUpperCase();
+    return val || 'BERHASIL';
+};
+
+const normalizeStatusKirim = (raw) => {
+    const val = String(raw || 'DIPROSES').trim().toUpperCase();
+    return STATUS_KIRIM_META[val] ? val : 'DIPROSES';
+};
+
+const extractDriveId = (url) => {
+    if (!url) return null;
+    const patterns = [
+        /lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]+)/,
+        /drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/,
+        /[?&]id=([a-zA-Z0-9_-]+)/
+    ];
+    for (const regex of patterns) {
+        const match = String(url).match(regex);
+        if (match && match[1]) return match[1];
+    }
+    return null;
+};
+
+const getBuktiCandidates = (url) => {
+    if (!url) return [];
+    const list = [];
+    const driveId = extractDriveId(url);
+    if (driveId) {
+        list.push(`https://drive.google.com/thumbnail?id=${driveId}&sz=w1000`);
+        list.push(`https://lh3.googleusercontent.com/d/${driveId}=w1000`);
+    }
+    list.push(url);
+    return [...new Set(list)];
+};
 
 export default function AdminDashboard() {
     // State Login
@@ -13,6 +56,14 @@ export default function AdminDashboard() {
     const [pesananData, setPesananData] = useState([]);
     const [menuData, setMenuData] = useState([]);
     const [loadingData, setLoadingData] = useState(false);
+    const [isRefreshing, setIsRefreshing] = useState(false);
+    const [fetchError, setFetchError] = useState('');
+    const [verifyingId, setVerifyingId] = useState(null);
+
+    // State Modal Bukti Pembayaran + Fallback Gambar Drive
+    const [selectedBukti, setSelectedBukti] = useState(null);
+    const [buktiSrcIndex, setBuktiSrcIndex] = useState(0);
+    const [buktiGagalLoad, setBuktiGagalLoad] = useState(false);
 
     // State Filter Laporan
     const [filterBulan, setFilterBulan] = useState('semua');
@@ -28,153 +79,321 @@ export default function AdminDashboard() {
 
     const formatWA = (nomor) => {
         if (!nomor) return '';
-        let no = nomor.toString().replace(/\D/g, '');
-        if (no.startsWith('0')) {
-        return '62' + no.substring(1);
-        }
-        if (no.startsWith('8')) {
-        return '62' + no;
-        }
+        const no = String(nomor).replace(/\D/g, '');
+        if (!no) return '';
+        if (no.startsWith('0')) return '62' + no.substring(1);
+        if (no.startsWith('8')) return '62' + no;
         return no;
     };
 
-    // === 1. FUNGSI LOGIN & FETCH ===
+    const formatImg = (url) => {
+        if (!url) return '';
+        const driveId = extractDriveId(url);
+        if (driveId) return `https://drive.google.com/thumbnail?id=${driveId}&sz=w800`;
+        return String(url).trim();
+    };
+
+    // === 1. FUNGSI LOGIN & FETCH (MENDUKUNG SILENT REFRESH) ===
+    const fetchData = useCallback(async (pinAdmin, { silent = false } = {}) => {
+        const activePin = pinAdmin ?? pin;
+        if (!activePin) return;
+
+        if (silent) setIsRefreshing(true);
+        else setLoadingData(true);
+
+        try {
+            const [resPesanan, resMenu] = await Promise.all([
+                fetch(`/api/gas?action=getPesanan&pin=${encodeURIComponent(activePin)}`).then(r => r.json()),
+                fetch('/api/gas?action=getMenu').then(r => r.json())
+            ]);
+
+            if (resPesanan.result === 'success' && Array.isArray(resPesanan.data)) {
+                setPesananData([...resPesanan.data].reverse());
+                setFetchError('');
+            } else {
+                setFetchError(resPesanan.message || 'Gagal memuat daftar pesanan.');
+            }
+
+            if (resMenu.result === 'success' && Array.isArray(resMenu.data)) {
+                setMenuData(resMenu.data);
+            }
+        } catch {
+            setFetchError('Koneksi bermasalah saat menyinkronkan data server.');
+        } finally {
+            setLoadingData(false);
+            setIsRefreshing(false);
+        }
+    }, [pin]);
+
+    // Auto-polling tiap 30 detik saat admin login agar bukti QRIS & status kurir langsung terbarui
+    useEffect(() => {
+        if (!isLoggedIn || !pin) return;
+        const poller = setInterval(() => {
+            fetchData(pin, { silent: true });
+        }, 30000);
+        return () => clearInterval(poller);
+    }, [isLoggedIn, pin, fetchData]);
+
+    // Reset state fallback gambar setiap kali modal bukti dibuka untuk pesanan lain
+    useEffect(() => {
+        setBuktiSrcIndex(0);
+        setBuktiGagalLoad(false);
+    }, [selectedBukti]);
+
     const handleLogin = async (e) => {
         e.preventDefault();
         setIsVerifying(true);
         setLoginError('');
         try {
-            const res = await fetch(`/api/gas?action=loginAdmin&pin=${pin}`);
+            const res = await fetch(`/api/gas?action=loginAdmin&pin=${encodeURIComponent(pin)}`);
             const data = await res.json();
             if (data.result === 'success') {
                 setIsLoggedIn(true);
-                fetchData();
+                fetchData(pin);
             } else {
                 setLoginError('PIN SALAH!');
             }
-        } catch (err) {
+        } catch {
             setLoginError('Koneksi Gagal!');
+        } finally {
+            setIsVerifying(false);
         }
-        setIsVerifying(false);
-    };
-
-    const fetchData = async () => {
-        setLoadingData(true);
-        try {
-            const [resPesanan, resMenu] = await Promise.all([
-                fetch(`/api/gas?action=getPesanan&pin=${pin}`).then(r => r.json()),
-                fetch('/api/gas?action=getMenu').then(r => r.json())
-            ]);
-            
-            if (resPesanan.result === 'success') setPesananData(resPesanan.data.reverse());
-            if (resMenu.result === 'success') setMenuData(resMenu.data);
-        } catch (err) {
-            console.error("Gagal memuat data", err);
-        }
-        setLoadingData(false);
     };
 
     // === 2. FUNGSI CRUD MENU ===
-    const formatImg = (url) => {
-        if (!url) return "";
-        if (url.includes("drive.google.com/file/d/")) {
-            const match = url.match(/\/d\/([a-zA-Z0-9_-]+)/);
-            if (match && match[1]) return `https://drive.google.com/thumbnail?id=${match[1]}&sz=w800`;
-        }
-        return url.trim();
-    };
-
     const simpanMenu = async (e) => {
         e.preventDefault();
         setIsSaving(true);
         const finalImgUrl = formatImg(formMenu.gambar);
         try {
-            await fetch('/api/gas', {
+            const res = await fetch('/api/gas', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: editId ? 'editMenu' : 'tambahMenu', id: editId, ...formMenu, gambar: finalImgUrl, pin })
+                body: JSON.stringify({
+                    action: editId ? 'editMenu' : 'tambahMenu',
+                    id: editId,
+                    ...formMenu,
+                    gambar: finalImgUrl,
+                    pin
+                })
             });
-            setShowModal(false);
-            fetchData();
-        } catch (err) { alert("Gagal menyimpan menu!"); }
-        setIsSaving(false);
+            const data = await res.json();
+            if (data.result === 'success') {
+                setShowModal(false);
+                await fetchData(pin, { silent: true });
+            } else {
+                alert(data.message || 'Gagal menyimpan menu!');
+            }
+        } catch {
+            alert('Koneksi gagal saat menyimpan menu!');
+        } finally {
+            setIsSaving(false);
+        }
     };
 
     const hapusMenu = async (id) => {
-        if (!confirm("Yakin hapus permanen?")) return;
+        if (!confirm('Yakin hapus permanen?')) return;
         try {
-            await fetch('/api/gas', {
-                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'deleteMenu', id, pin })
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'deleteMenu', id, pin })
             });
-            fetchData();
-        } catch (err) { alert("Gagal menghapus!"); }
+            const data = await res.json();
+            if (data.result === 'success') {
+                await fetchData(pin, { silent: true });
+            } else {
+                alert(data.message || 'Gagal menghapus menu!');
+            }
+        } catch {
+            alert('Koneksi gagal saat menghapus menu!');
+        }
     };
 
     const openEditModal = (menu) => {
-        setEditId(menu.ID); setFormMenu({ nama: menu.Nama, deskripsi: menu.Deskripsi, harga: menu.Harga, stok: menu.Stok, gambar: menu.Gambar || '' }); setShowModal(true);
-    };
-    const openAddModal = () => {
-        setEditId(null); setFormMenu({ nama: '', deskripsi: '', harga: '', stok: '', gambar: '' }); setShowModal(true);
+        setEditId(menu.ID);
+        setFormMenu({
+            nama: menu.Nama,
+            deskripsi: menu.Deskripsi,
+            harga: menu.Harga,
+            stok: menu.Stok,
+            gambar: menu.Gambar || ''
+        });
+        setShowModal(true);
     };
 
-    // === 3. KALKULASI DASHBOARD UMUM ===
-    const totalPendapatanUmum = pesananData.reduce((sum, p) => sum + (parseInt(p.TotalHarga) || 0), 0);
+    const openAddModal = () => {
+        setEditId(null);
+        setFormMenu({ nama: '', deskripsi: '', harga: '', stok: '', gambar: '' });
+        setShowModal(true);
+    };
+
+    // === 3. VERIFIKASI PEMBAYARAN, STATUS KIRIM & HAPUS PESANAN ===
+    const handleVerifikasi = async (orderId, statusBaru) => {
+        const pesan = statusBaru === 'BERHASIL'
+            ? `Terima pembayaran untuk ${orderId}? Pesanan akan masuk ke Dashboard Kurir.`
+            : `Tolak pesanan ${orderId}? Stok menu akan otomatis dikembalikan.`;
+        if (!confirm(pesan)) return;
+
+        setVerifyingId(orderId);
+        try {
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'updateStatusPesanan', orderId, statusBaru, pin })
+            });
+            const data = await res.json();
+            if (data.result === 'success') {
+                setSelectedBukti(null);
+                await fetchData(pin, { silent: true });
+            } else {
+                alert(data.message || 'Gagal memperbarui status.');
+            }
+        } catch {
+            alert('Koneksi gagal.');
+        } finally {
+            setVerifyingId(null);
+        }
+    };
+
+    const handleUpdateKirim = async (orderId, statusPengiriman) => {
+        setVerifyingId(orderId);
+        try {
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'updateStatusPengiriman', orderId, statusPengiriman, pin })
+            });
+            const data = await res.json();
+            if (data.result === 'success') {
+                await fetchData(pin, { silent: true });
+            } else {
+                alert(data.message || 'Gagal memperbarui status pengiriman.');
+            }
+        } catch {
+            alert('Koneksi gagal.');
+        } finally {
+            setVerifyingId(null);
+        }
+    };
+
+    const handleHapusPesanan = async (p) => {
+        const statusNow = normalizeStatusBayar(p.Status);
+        const label = p.OrderID || p.NamaPemesan;
+        const infoStok = (statusNow === 'MENUNGGU_BAYAR' || statusNow === 'MENUNGGU_VERIFIKASI')
+            ? '\n(Stok yang tertahan akan otomatis dikembalikan)'
+            : '';
+        if (!confirm(`Yakin hapus permanen pesanan ${label} dari List Harian?${infoStok}`)) return;
+
+        const keyId = p.OrderID || `${p.Timestamp}-${p.NamaPemesan}`;
+        setVerifyingId(keyId);
+        try {
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'deletePesanan',
+                    orderId: p.OrderID || '',
+                    timestamp: p.Timestamp,
+                    nama: p.NamaPemesan,
+                    pin
+                })
+            });
+            const data = await res.json();
+            if (data.result === 'success') {
+                await fetchData(pin, { silent: true });
+            } else {
+                alert(data.message || 'Gagal menghapus pesanan.');
+            }
+        } catch {
+            alert('Koneksi gagal saat menghapus pesanan.');
+        } finally {
+            setVerifyingId(null);
+        }
+    };
+
+    // === 4. KALKULASI DASHBOARD UMUM ===
+    const isLunas = (status) => normalizeStatusBayar(status) === 'BERHASIL';
+    const pesananLunas = pesananData.filter(p => isLunas(p.Status));
+    const pesananPerluVerifikasi = pesananData.filter(p => normalizeStatusBayar(p.Status) === 'MENUNGGU_VERIFIKASI');
+    const totalPendapatanUmum = pesananLunas.reduce((sum, p) => sum + (parseInt(p.TotalHarga, 10) || 0), 0);
+
     const groupedByDateAll = pesananData.reduce((acc, row) => {
         const dateObj = new Date(row.Timestamp);
-        const tglKey = isNaN(dateObj) ? "Lainnya" : dateObj.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
-        const jam = isNaN(dateObj) ? row.Timestamp : `${dateObj.getHours().toString().padStart(2,'0')}:${dateObj.getMinutes().toString().padStart(2,'0')}`;
+        const validDate = !Number.isNaN(dateObj.getTime());
+        const tglKey = validDate
+            ? dateObj.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' })
+            : 'Lainnya';
+        const jam = validDate
+            ? `${dateObj.getHours().toString().padStart(2, '0')}:${dateObj.getMinutes().toString().padStart(2, '0')}`
+            : String(row.Timestamp || '');
         if (!acc[tglKey]) acc[tglKey] = { pesanan: [], subtotal: 0, count: 0 };
         acc[tglKey].pesanan.push({ ...row, jam });
-        acc[tglKey].subtotal += (parseInt(row.TotalHarga) || 0); acc[tglKey].count += 1; return acc;
+        if (isLunas(row.Status)) {
+            acc[tglKey].subtotal += (parseInt(row.TotalHarga, 10) || 0);
+        }
+        acc[tglKey].count += 1;
+        return acc;
     }, {});
 
-    // === 4. LOGIKA FILTER LAPORAN & CETAK PDF ===
-    const availableYears = [...new Set(pesananData.map(p => {
-        const d = new Date(p.Timestamp); return isNaN(d) ? null : d.getFullYear();
+    // === 5. LOGIKA FILTER LAPORAN & CETAK PDF (KHUSUS LUNAS) ===
+    const availableYears = [...new Set(pesananLunas.map(p => {
+        const d = new Date(p.Timestamp);
+        return Number.isNaN(d.getTime()) ? null : d.getFullYear();
     }).filter(Boolean))].sort((a, b) => b - a);
 
-    const pesananLaporanFiltered = pesananData.filter(p => {
+    const pesananLaporanFiltered = pesananLunas.filter(p => {
         const d = new Date(p.Timestamp);
-        if (isNaN(d)) return true;
+        if (Number.isNaN(d.getTime())) return filterBulan === 'semua' && filterTahun === 'semua';
         const matchBulan = filterBulan === 'semua' || (d.getMonth() + 1).toString() === filterBulan;
         const matchTahun = filterTahun === 'semua' || d.getFullYear().toString() === filterTahun;
         return matchBulan && matchTahun;
     });
 
-    const laporanTotalOmset = pesananLaporanFiltered.reduce((sum, p) => sum + (parseInt(p.TotalHarga) || 0), 0);
-    
+    const laporanTotalOmset = pesananLaporanFiltered.reduce((sum, p) => sum + (parseInt(p.TotalHarga, 10) || 0), 0);
+
     const laporanGroupedHarian = pesananLaporanFiltered.reduce((acc, row) => {
         const dateObj = new Date(row.Timestamp);
-        const tglKey = isNaN(dateObj) ? "Lainnya" : dateObj.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
+        const tglKey = Number.isNaN(dateObj.getTime())
+            ? 'Lainnya'
+            : dateObj.toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
         if (!acc[tglKey]) acc[tglKey] = { subtotal: 0, count: 0 };
-        acc[tglKey].subtotal += (parseInt(row.TotalHarga) || 0); acc[tglKey].count += 1; return acc;
+        acc[tglKey].subtotal += (parseInt(row.TotalHarga, 10) || 0);
+        acc[tglKey].count += 1;
+        return acc;
     }, {});
 
-    // Cetak PDF Dinamis Berdasarkan Filter
     const cetakPDF = () => {
-        if (pesananLaporanFiltered.length === 0) { alert("Data kosong, tidak ada yang bisa dicetak."); return; }
+        if (pesananLaporanFiltered.length === 0) {
+            alert('Data kosong, tidak ada yang bisa dicetak.');
+            return;
+        }
 
-        // Kalkulasi Menu Terlaris di periode filter
-        let menuCount = {};
+        const menuCount = {};
         pesananLaporanFiltered.forEach(row => {
             if (row.DetailPesanan) {
-                let items = row.DetailPesanan.split(",");
+                const items = String(row.DetailPesanan).split(',');
                 items.forEach(item => {
-                    let parts = item.trim().split("x ");
-                    if (parts.length === 2) {
-                        let qty = parseInt(parts[0]); let name = parts[1];
+                    const match = item.trim().match(/^(\d+)x\s+(.+)$/);
+                    if (match) {
+                        const qty = parseInt(match[1], 10);
+                        const name = match[2];
                         menuCount[name] = (menuCount[name] || 0) + qty;
                     }
                 });
             }
         });
-        
-        let bestMenu = "-"; let maxQty = 0;
+
+        let bestMenu = '-';
+        let maxQty = 0;
         for (const [name, qty] of Object.entries(menuCount)) {
-            if (qty > maxQty) { maxQty = qty; bestMenu = name; }
+            if (qty > maxQty) {
+                maxQty = qty;
+                bestMenu = name;
+            }
         }
 
-        let tbodyHtml = "";
+        let tbodyHtml = '';
         for (const [tgl, stat] of Object.entries(laporanGroupedHarian)) {
             tbodyHtml += `<tr><td>${tgl}</td><td>${stat.count}</td><td class="text-right">${stat.subtotal.toLocaleString('id-ID')}</td></tr>`;
         }
@@ -271,35 +490,50 @@ export default function AdminDashboard() {
         `;
 
         const printWindow = window.open('', '_blank');
+        if (!printWindow) {
+            alert('Pop-up diblokir browser. Izinkan pop-up untuk mencetak PDF.');
+            return;
+        }
         printWindow.document.write(printHTML);
         printWindow.document.close();
     };
 
     const downloadCSV = () => {
-        if (pesananLaporanFiltered.length === 0) { alert("Data kosong, tidak ada yang bisa diunduh."); return; }
-        
-        // 1. Tambahkan header "No HP" di urutan CSV
-        let csvContent = "data:text/csv;charset=utf-8,Timestamp,Nama Pemesan,No HP,Alamat,Detail Pesanan,Kloter,Total Harga\r\n";
-        
+        if (pesananLaporanFiltered.length === 0) {
+            alert('Data kosong, tidak ada yang bisa diunduh.');
+            return;
+        }
+
+        const csvRows = ['Timestamp,OrderID,Nama Pemesan,No HP,Alamat,Detail Pesanan,Kloter,Status Pengiriman,Total Harga'];
+
         pesananLaporanFiltered.forEach(row => {
-            const escapedAlamat = `"${(row.Alamat || "").replace(/"/g, '""')}"`;
-            const escapedDetail = `"${(row.DetailPesanan || "").replace(/"/g, '""')}"`;
-            const noHpAman = row.NoHp ? `'${row.NoHp}` : '-'; 
-            
-            // 2. Sisipkan row.NoHp ke dalam baris data
-            csvContent += `${row.Timestamp},${row.NamaPemesan},${noHpAman},${escapedAlamat},${escapedDetail},${row.Kloter},${row.TotalHarga}\r\n`;
+            const esc = (val) => `"${String(val || '').replace(/"/g, '""')}"`;
+            const noHpAman = row.NoHp ? `="${String(row.NoHp).replace(/"/g, '')}"` : '"-"';
+            csvRows.push([
+                esc(row.Timestamp),
+                esc(row.OrderID),
+                esc(row.NamaPemesan),
+                noHpAman,
+                esc(row.Alamat),
+                esc(row.DetailPesanan),
+                esc(row.Kloter),
+                esc(row.StatusPengiriman || 'DIPROSES'),
+                row.TotalHarga || 0
+            ].join(','));
         });
-        
+
+        const blob = new Blob([csvRows.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
         const namaBulanStr = filterBulan !== 'semua' ? `_Bulan-${filterBulan}` : '';
         const namaTahunStr = filterTahun !== 'semua' ? `_Tahun-${filterTahun}` : '';
 
-        const encodedUri = encodeURI(csvContent);
-        const link = document.createElement("a");
-        link.setAttribute("href", encodedUri);
-        link.setAttribute("download", `Laporan_Mie_Jebew${namaBulanStr}${namaTahunStr}.csv`);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `Laporan_Mie_Jebew${namaBulanStr}${namaTahunStr}.csv`;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+        URL.revokeObjectURL(url);
     };
 
     // === RENDER LAYAR LOGIN ===
@@ -309,8 +543,19 @@ export default function AdminDashboard() {
                 <form onSubmit={handleLogin} className="bg-white border-4 border-bvblack shadow-brutal-lg p-8 md:p-10 w-full max-w-sm text-center">
                     <h1 className="text-4xl font-display text-bvblack mb-2 uppercase">ADMIN <span className="text-bvred">MIE JEBEW.</span></h1>
                     <p className="font-bold text-gray-500 mb-8">AREA TERBATAS</p>
-                    <input type="password" required value={pin} onChange={e => setPin(e.target.value)} placeholder="MASUKKAN PIN" className="w-full border-4 border-bvblack p-4 mb-4 text-center tracking-widest text-xl font-bold focus:outline-none bg-bvcream shadow-[4px_4px_0_0_#111]" />
-                    <button type="submit" disabled={isVerifying} className="bg-bvred text-white border-4 border-bvblack p-4 font-display text-xl w-full uppercase shadow-[4px_4px_0_0_#111] hover:translate-x-1 hover:translate-y-1 transition-all disabled:opacity-50">
+                    <input
+                        type="password"
+                        required
+                        value={pin}
+                        onChange={e => setPin(e.target.value)}
+                        placeholder="MASUKKAN PIN"
+                        className="w-full border-4 border-bvblack p-4 mb-4 text-center tracking-widest text-xl font-bold focus:outline-none bg-bvcream shadow-[4px_4px_0_0_#111]"
+                    />
+                    <button
+                        type="submit"
+                        disabled={isVerifying}
+                        className="bg-bvred text-white border-4 border-bvblack p-4 font-display text-xl w-full uppercase shadow-[4px_4px_0_0_#111] hover:translate-x-1 hover:translate-y-1 transition-all disabled:opacity-50"
+                    >
                         {isVerifying ? 'MEMERIKSA...' : 'LOGIN'}
                     </button>
                     {loginError && <p className="text-bvred mt-4 font-bold uppercase">{loginError}</p>}
@@ -319,10 +564,18 @@ export default function AdminDashboard() {
         );
     }
 
+    // Persiapkan kandidat URL gambar Drive untuk modal bukti pembayaran
+    const buktiCandidates = selectedBukti ? getBuktiCandidates(selectedBukti.url) : [];
+    const currentBuktiSrc = buktiCandidates[buktiSrcIndex] || '';
+    const selectedDriveId = selectedBukti ? extractDriveId(selectedBukti.url) : null;
+    const buktiFullUrl = selectedDriveId
+        ? `https://drive.google.com/file/d/${selectedDriveId}/view`
+        : (selectedBukti?.url || '');
+
     // === RENDER LAYOUT DASHBOARD ===
     return (
         <div className="flex h-screen w-full bg-bvcream overflow-hidden">
-            {isSidebarOpen && <div className="fixed inset-0 bg-bvblack bg-opacity-50 z-30 md:hidden" onClick={() => setIsSidebarOpen(false)}></div>}
+            {isSidebarOpen && <div className="fixed inset-0 bg-bvblack/50 z-30 md:hidden" onClick={() => setIsSidebarOpen(false)}></div>}
 
             <aside className={`fixed md:relative inset-y-0 left-0 z-40 w-64 bg-white border-r-4 border-bvblack flex flex-col justify-between transform transition-transform duration-300 ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'}`}>
                 <div>
@@ -331,8 +584,17 @@ export default function AdminDashboard() {
                     </div>
                     <nav className="p-4 space-y-3 mt-2 font-display uppercase">
                         {['overview', 'orders', 'laporan', 'foods'].map((tab) => (
-                            <button key={tab} onClick={() => { setView(tab); setIsSidebarOpen(false); }} className={`w-full flex items-center px-4 py-3 border-4 border-bvblack transition-all shadow-[2px_2px_0_0_#111] hover:translate-x-1 hover:translate-y-1 ${view === tab ? 'bg-bvred text-white' : 'bg-white text-bvblack'}`}>
-                                {tab === 'overview' ? 'DASHBOARD' : tab === 'orders' ? 'LIST HARIAN' : tab === 'laporan' ? 'LAPORAN' : 'MENU STOK'}
+                            <button
+                                key={tab}
+                                onClick={() => { setView(tab); setIsSidebarOpen(false); }}
+                                className={`w-full flex items-center justify-between px-4 py-3 border-4 border-bvblack transition-all shadow-[2px_2px_0_0_#111] hover:translate-x-1 hover:translate-y-1 ${view === tab ? 'bg-bvred text-white' : 'bg-white text-bvblack'}`}
+                            >
+                                <span>{tab === 'overview' ? 'DASHBOARD' : tab === 'orders' ? 'LIST HARIAN' : tab === 'laporan' ? 'LAPORAN' : 'MENU STOK'}</span>
+                                {tab === 'orders' && pesananPerluVerifikasi.length > 0 && (
+                                    <span className="bg-bvyellow text-bvblack border-2 border-bvblack px-2 py-0.5 text-xs">
+                                        {pesananPerluVerifikasi.length}
+                                    </span>
+                                )}
                             </button>
                         ))}
                     </nav>
@@ -346,6 +608,14 @@ export default function AdminDashboard() {
                 <header className="h-20 bg-white border-b-4 border-bvblack flex items-center justify-between px-6 shrink-0">
                     <button onClick={() => setIsSidebarOpen(true)} className="md:hidden font-display text-xl bg-bvyellow border-2 border-bvblack px-3 py-1 shadow-[2px_2px_0_0_#111]">MENU</button>
                     <div className="ml-auto font-display text-lg uppercase flex items-center gap-4">
+                        <button
+                            type="button"
+                            onClick={() => fetchData(pin, { silent: pesananData.length > 0 })}
+                            disabled={loadingData || isRefreshing}
+                            className="bg-bvyellow text-bvblack border-2 border-bvblack px-3 py-1.5 text-xs sm:text-sm font-display uppercase shadow-[2px_2px_0_0_#111] hover:bg-bvblack hover:text-white active:translate-x-0.5 active:translate-y-0.5 transition-all disabled:opacity-50"
+                        >
+                            {loadingData || isRefreshing ? '⏳ MENYEGARKAN...' : '🔄 REFRESH'}
+                        </button>
                         <span className="hidden sm:inline">HALLO, BOSS!</span>
                         <div className="w-10 h-10 bg-bvred border-2 border-bvblack text-white flex items-center justify-center shadow-[2px_2px_0_0_#111]">AD</div>
                     </div>
@@ -354,17 +624,27 @@ export default function AdminDashboard() {
                 <div className="flex-1 overflow-y-auto p-4 md:p-8 custom-scrollbar">
                     {loadingData && <p className="font-display text-xl uppercase mb-4 animate-pulse">Memuat Data dari Server...</p>}
 
+                    {fetchError && (
+                        <div className="bg-bvred text-white border-4 border-bvblack p-4 mb-6 font-bold uppercase shadow-brutal">
+                            ⚠️ {fetchError}
+                        </div>
+                    )}
+
                     {view === 'overview' && (
                         <div className="space-y-6">
                             <h2 className="text-4xl font-display uppercase border-b-4 border-bvblack pb-2">DASHBOARD</h2>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
                                 <div className="bg-bvyellow p-6 border-4 border-bvblack shadow-brutal">
-                                    <h3 className="text-5xl font-display">{pesananData.length}</h3>
-                                    <p className="font-bold uppercase mt-2">Total Pesanan</p>
+                                    <h3 className="text-5xl font-display">{pesananLunas.length}</h3>
+                                    <p className="font-bold uppercase mt-2">Pesanan Lunas</p>
+                                </div>
+                                <div className="bg-white p-6 border-4 border-bvblack shadow-brutal">
+                                    <h3 className="text-5xl font-display text-bvblack">{pesananPerluVerifikasi.length}</h3>
+                                    <p className="font-bold uppercase mt-2">Perlu Verifikasi</p>
                                 </div>
                                 <div className="bg-bvcream p-6 border-4 border-bvblack shadow-brutal">
                                     <h3 className="text-5xl font-display text-bvred">Rp{totalPendapatanUmum.toLocaleString('id-ID')}</h3>
-                                    <p className="font-bold uppercase mt-2">Total Omset</p>
+                                    <p className="font-bold uppercase mt-2">Total Omset Lunas</p>
                                 </div>
                             </div>
                         </div>
@@ -372,48 +652,180 @@ export default function AdminDashboard() {
 
                     {view === 'orders' && (
                         <div className="space-y-6">
-                            <h2 className="text-4xl font-display uppercase border-b-4 border-bvblack pb-2">LIST HARIAN</h2>
-                            {Object.entries(groupedByDateAll).map(([tgl, obj], idx) => (
-                                <div key={idx} className="bg-white border-4 border-bvblack shadow-brutal mb-8 overflow-hidden">
-                                    <div className="bg-bvblack text-white p-4 flex justify-between items-center flex-wrap gap-2 border-b-4 border-bvblack">
-                                        <h4 className="font-display text-xl uppercase">📅 {tgl}</h4>
-                                        <span className="bg-bvyellow text-bvblack border-2 border-bvblack px-3 py-1 font-display text-sm">OMSET: Rp{obj.subtotal.toLocaleString('id-ID')}</span>
-                                    </div>
-                                    <div className="overflow-x-auto">
-                                        <table className="w-full text-left font-bold text-sm whitespace-nowrap">
-                                            <thead className="bg-bvcream border-b-4 border-bvblack uppercase">
-                                                <tr>
-                                                    <th className="px-4 py-3">Nama</th>
-                                                    <th className="px-4 py-3">Waktu</th>
-                                                    <th className="px-4 py-3">Kloter</th>
-                                                    <th className="px-4 py-3">Total</th>
-                                                    <th className="px-4 py-3 text-center">Aksi</th> 
-                                                </tr>
-                                            </thead>
-                                            <tbody className="divide-y-2 divide-bvblack">
-                                                {obj.pesanan.map((p, i) => (
-                                                    <tr key={i} className="hover:bg-gray-100">
-                                                        <td className="px-4 py-3">{p.NamaPemesan}</td>
-                                                        <td className="px-4 py-3 text-gray-500">{p.jam}</td>
-                                                        <td className="px-4 py-3"><span className="bg-bvred text-white px-2 border-2 border-bvblack">{p.Kloter}</span></td>
-                                                        <td className="px-4 py-3 text-bvred">Rp{parseInt(p.TotalHarga || 0).toLocaleString('id-ID')}</td>
-                                                        <td className="px-4 py-3">
-                                                            <a
-                                                                href={`https://wa.me/${formatWA(p.NoHp)}?text=${encodeURIComponent(`Halo *${p.NamaPemesan}*, pesanan Mie Jebew kamu untuk *Kloter ${p.Kloter}* sudah kami terima dan sedang diproses. Mohon ditunggu ya! 🔥`)}`}
-                                                                target="_blank"
-                                                                rel="noopener noreferrer"
-                                                                className="bg-[#25D366] text-white font-bold border-2 border-bvblack px-3 py-1 shadow-[2px_2px_0_0_#111] hover:bg-green-600 transition-colors uppercase text-xs"
-                                                            >
-                                                                Chat WA
-                                                            </a>
-                                                        </td>
-                                                    </tr>
-                                                ))}
-                                            </tbody>
-                                        </table>
-                                    </div>
+                            <div className="flex flex-wrap items-end justify-between gap-2 border-b-4 border-bvblack pb-2">
+                                <h2 className="text-4xl font-display uppercase">LIST HARIAN</h2>
+                                <span className="text-xs font-bold uppercase text-gray-600">Auto-Sync 30 Detik</span>
+                            </div>
+
+                            {Object.entries(groupedByDateAll).length === 0 && !loadingData ? (
+                                <div className="bg-white border-4 border-bvblack shadow-brutal p-10 text-center font-display text-xl uppercase">
+                                    Belum ada pesanan masuk.
                                 </div>
-                            ))}
+                            ) : (
+                                Object.entries(groupedByDateAll).map(([tgl, obj]) => (
+                                    <div key={tgl} className="bg-white border-4 border-bvblack shadow-brutal mb-8 overflow-hidden">
+                                        <div className="bg-bvblack text-white p-4 flex justify-between items-center flex-wrap gap-2 border-b-4 border-bvblack">
+                                            <h4 className="font-display text-xl uppercase">📅 {tgl}</h4>
+                                            <span className="bg-bvyellow text-bvblack border-2 border-bvblack px-3 py-1 font-display text-sm">OMSET LUNAS: Rp{obj.subtotal.toLocaleString('id-ID')}</span>
+                                        </div>
+                                        <div className="overflow-x-auto">
+                                            <table className="w-full text-left font-bold text-sm whitespace-nowrap">
+                                                <thead className="bg-bvcream border-b-4 border-bvblack uppercase">
+                                                    <tr>
+                                                        <th className="px-4 py-3">Nama & Pesanan</th>
+                                                        <th className="px-4 py-3">Waktu</th>
+                                                        <th className="px-4 py-3">Kloter</th>
+                                                        <th className="px-4 py-3">Total</th>
+                                                        <th className="px-4 py-3">Bukti Bayar</th>
+                                                        <th className="px-4 py-3">Status</th>
+                                                        <th className="px-4 py-3">Aksi</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody className="divide-y-2 divide-bvblack">
+                                                    {obj.pesanan.map((p, i) => {
+                                                        const statusTampil = normalizeStatusBayar(p.Status);
+                                                        const statusKirim = statusTampil === 'BERHASIL' ? normalizeStatusKirim(p.StatusPengiriman) : '';
+                                                        const kirimMeta = statusKirim ? STATUS_KIRIM_META[statusKirim] : null;
+                                                        const waNumber = formatWA(p.NoHp);
+                                                        const rowKey = p.OrderID || `${p.Timestamp}-${p.NamaPemesan}-${i}`;
+                                                        const deleteLockKey = p.OrderID || `${p.Timestamp}-${p.NamaPemesan}`;
+
+                                                        const waLunasText = `Halo *${p.NamaPemesan}*, pembayaran pesanan${p.OrderID ? ` *${p.OrderID}*` : ''} (Kloter ${p.Kloter}) sudah TERVERIFIKASI LUNAS dan sedang disiapkan! 🔥`;
+                                                        const waTolakText = `Halo *${p.NamaPemesan}*, mohon maaf pesanan${p.OrderID ? ` *${p.OrderID}*` : ''} kami *TOLAK* karena bukti pembayaran tidak valid / nominal tidak sesuai. Stok telah dikembalikan. Silakan lakukan pemesanan ulang atau hubungi kami jika ada kekeliruan. 🙏`;
+
+                                                        return (
+                                                            <tr key={rowKey} className="hover:bg-gray-100">
+                                                                <td className="px-4 py-3">
+                                                                    <div>{p.NamaPemesan}</div>
+                                                                    {p.OrderID && <div className="text-[11px] text-gray-500">{p.OrderID}</div>}
+                                                                    {p.DetailPesanan && <div className="text-xs text-gray-700 font-normal max-w-xs truncate">{p.DetailPesanan}</div>}
+                                                                </td>
+                                                                <td className="px-4 py-3 text-gray-500">{p.jam}</td>
+                                                                <td className="px-4 py-3"><span className="bg-bvred text-white px-2 border-2 border-bvblack">{p.Kloter}</span></td>
+                                                                <td className="px-4 py-3 text-bvred">Rp{(parseInt(p.TotalHarga, 10) || 0).toLocaleString('id-ID')}</td>
+                                                                <td className="px-4 py-3">
+                                                                    {p.BuktiBayar ? (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => setSelectedBukti({
+                                                                                orderId: p.OrderID,
+                                                                                status: statusTampil,
+                                                                                url: p.BuktiBayar,
+                                                                                nama: p.NamaPemesan,
+                                                                                total: parseInt(p.TotalHarga, 10) || 0,
+                                                                                kloter: p.Kloter,
+                                                                                detail: p.DetailPesanan
+                                                                            })}
+                                                                            className="bg-bvyellow text-bvblack font-display border-2 border-bvblack px-3 py-1 shadow-[2px_2px_0_0_#111] hover:bg-bvblack hover:text-white transition-colors uppercase text-xs"
+                                                                        >
+                                                                            🧾 LIHAT BUKTI
+                                                                        </button>
+                                                                    ) : (
+                                                                        <span className="bg-gray-200 text-gray-500 px-2 py-1 border-2 border-gray-400 text-xs uppercase">KOSONG</span>
+                                                                    )}
+                                                                </td>
+
+                                                                {/* KOLOM STATUS: BAYAR + PENGIRIMAN (2 ARAH DARI KURIR) */}
+                                                                <td className="px-4 py-3">
+                                                                    <div className="flex flex-col gap-1 items-start">
+                                                                        <span className={`px-2 py-0.5 border-2 border-bvblack text-[11px] font-display uppercase ${
+                                                                            statusTampil === 'BERHASIL' ? 'bg-green-300' :
+                                                                            statusTampil === 'MENUNGGU_VERIFIKASI' ? 'bg-bvyellow' :
+                                                                            statusTampil === 'MENUNGGU_BAYAR' ? 'bg-blue-200' :
+                                                                            'bg-bvred text-white'
+                                                                        }`}>
+                                                                            {statusTampil.replace(/_/g, ' ')}
+                                                                        </span>
+
+                                                                        {kirimMeta && (
+                                                                            <span className={`px-2 py-0.5 border-2 border-bvblack text-[11px] font-display uppercase ${kirimMeta.cls}`}>
+                                                                                {kirimMeta.label}
+                                                                            </span>
+                                                                        )}
+                                                                    </div>
+                                                                </td>
+
+                                                                {/* KOLOM AKSI */}
+                                                                <td className="px-4 py-3">
+                                                                    <div className="flex gap-2 items-center flex-wrap">
+                                                                        {(statusTampil === 'MENUNGGU_VERIFIKASI' || statusTampil === 'MENUNGGU_BAYAR') && p.OrderID && (
+                                                                            <>
+                                                                                <button
+                                                                                    type="button"
+                                                                                    disabled={verifyingId === p.OrderID}
+                                                                                    onClick={() => handleVerifikasi(p.OrderID, 'BERHASIL')}
+                                                                                    className="bg-green-500 text-white border-2 border-bvblack px-2 py-1 text-xs font-display hover:bg-green-600 disabled:opacity-50"
+                                                                                >
+                                                                                    ✓ TERIMA
+                                                                                </button>
+                                                                                <button
+                                                                                    type="button"
+                                                                                    disabled={verifyingId === p.OrderID}
+                                                                                    onClick={() => handleVerifikasi(p.OrderID, 'DITOLAK')}
+                                                                                    className="bg-bvred text-white border-2 border-bvblack px-2 py-1 text-xs font-display hover:bg-bvblack disabled:opacity-50"
+                                                                                >
+                                                                                    ✕ TOLAK
+                                                                                </button>
+                                                                            </>
+                                                                        )}
+
+                                                                        {/* ADMIN TANDAI DIKEMAS (KIRIM SINYAL KE KURIR) */}
+                                                                        {statusTampil === 'BERHASIL' && statusKirim === 'DIPROSES' && p.OrderID && (
+                                                                            <button
+                                                                                type="button"
+                                                                                disabled={verifyingId === p.OrderID}
+                                                                                onClick={() => handleUpdateKirim(p.OrderID, 'DIKEMAS')}
+                                                                                className="bg-bvyellow text-bvblack border-2 border-bvblack px-2.5 py-1 text-xs font-display shadow-[2px_2px_0_0_#111] hover:bg-bvblack hover:text-white disabled:opacity-50"
+                                                                            >
+                                                                                📦 TANDAI DIKEMAS
+                                                                            </button>
+                                                                        )}
+
+                                                                        {/* WA LUNAS */}
+                                                                        {statusTampil === 'BERHASIL' && waNumber && (
+                                                                            <a
+                                                                                href={`https://wa.me/${waNumber}?text=${encodeURIComponent(waLunasText)}`}
+                                                                                target="_blank"
+                                                                                rel="noopener noreferrer"
+                                                                                className="bg-[#25D366] text-white font-bold border-2 border-bvblack px-2.5 py-1 shadow-[2px_2px_0_0_#111] hover:bg-green-600 text-xs uppercase"
+                                                                            >
+                                                                                WA LUNAS
+                                                                            </a>
+                                                                        )}
+
+                                                                        {/* WA TOLAK (BUKTI TIDAK VALID) */}
+                                                                        {statusTampil === 'DITOLAK' && waNumber && (
+                                                                            <a
+                                                                                href={`https://wa.me/${waNumber}?text=${encodeURIComponent(waTolakText)}`}
+                                                                                target="_blank"
+                                                                                rel="noopener noreferrer"
+                                                                                className="bg-bvred text-white font-bold border-2 border-bvblack px-2.5 py-1 shadow-[2px_2px_0_0_#111] hover:bg-bvblack text-xs uppercase"
+                                                                            >
+                                                                                💬 WA TOLAK
+                                                                            </a>
+                                                                        )}
+
+                                                                        {/* TOMBOL HAPUS PESANAN */}
+                                                                        <button
+                                                                            type="button"
+                                                                            disabled={verifyingId === deleteLockKey}
+                                                                            onClick={() => handleHapusPesanan(p)}
+                                                                            title="Hapus pesanan dari list harian"
+                                                                            className="bg-white text-bvred border-2 border-bvblack px-2 py-1 text-xs font-display hover:bg-bvred hover:text-white disabled:opacity-50"
+                                                                        >
+                                                                            🗑️
+                                                                        </button>
+                                                                    </div>
+                                                                </td>
+                                                            </tr>
+                                                        );
+                                                    })}
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </div>
+                                ))
+                            )}
                         </div>
                     )}
 
@@ -421,7 +833,7 @@ export default function AdminDashboard() {
                         <div className="space-y-6">
                             <div className="flex flex-col md:flex-row justify-between items-start md:items-end gap-4 border-b-4 border-bvblack pb-4">
                                 <h2 className="text-4xl font-display uppercase">LAPORAN</h2>
-                                
+
                                 <div className="flex flex-wrap gap-3 w-full md:w-auto">
                                     <select value={filterBulan} onChange={e => setFilterBulan(e.target.value)} className="bg-white border-4 border-bvblack px-4 py-2 font-bold focus:outline-none shadow-[2px_2px_0_0_#111]">
                                         <option value="semua">Semua Bulan</option>
@@ -445,7 +857,7 @@ export default function AdminDashboard() {
                                             <option key={yr} value={yr}>{yr}</option>
                                         ))}
                                     </select>
-                                    
+
                                     <button onClick={cetakPDF} className="bg-bvred text-white px-6 py-2 font-display uppercase hover:bg-bvblack transition-colors shadow-[4px_4px_0_0_#111]">🖨️ CETAK PDF</button>
                                     <button onClick={downloadCSV} className="bg-bvblack text-white px-6 py-2 font-display uppercase hover:bg-bvred transition-colors shadow-[4px_4px_0_0_#111]">💾 UNDUH CSV</button>
                                 </div>
@@ -477,8 +889,8 @@ export default function AdminDashboard() {
                                         {Object.entries(laporanGroupedHarian).length === 0 ? (
                                             <tr><td colSpan="3" className="px-6 py-8 text-center text-gray-500">Tidak ada data di periode ini.</td></tr>
                                         ) : (
-                                            Object.entries(laporanGroupedHarian).map(([tgl, stat], idx) => (
-                                                <tr key={idx} className="hover:bg-gray-100">
+                                            Object.entries(laporanGroupedHarian).map(([tgl, stat]) => (
+                                                <tr key={tgl} className="hover:bg-gray-100">
                                                     <td className="px-6 py-4">{tgl}</td>
                                                     <td className="px-6 py-4">{stat.count} Pesanan</td>
                                                     <td className="px-6 py-4 text-bvred text-lg">Rp{stat.subtotal.toLocaleString('id-ID')}</td>
@@ -498,19 +910,53 @@ export default function AdminDashboard() {
                                 {menuData.map(menu => (
                                     <div key={menu.ID} className="bg-white border-4 border-bvblack shadow-brutal p-4 flex flex-col justify-between">
                                         <div className="w-full h-48 border-4 border-bvblack mb-4 relative bg-bvcream overflow-hidden">
-                                            <img src={menu.Gambar ? formatImg(menu.Gambar) : 'https://placehold.co/400x300'} className="w-full h-full object-cover grayscale-[20%]" alt={menu.Nama} />
+                                            <img
+                                                src={menu.Gambar ? formatImg(menu.Gambar) : 'https://placehold.co/400x300'}
+                                                referrerPolicy="no-referrer"
+                                                className="w-full h-full object-cover grayscale-[20%]"
+                                                alt={menu.Nama}
+                                            />
                                             <div className="absolute top-2 right-2 flex gap-2">
                                                 <button onClick={() => openEditModal(menu)} className="bg-bvyellow border-2 border-bvblack p-2 hover:bg-white">✏️</button>
                                                 <button onClick={() => hapusMenu(menu.ID)} className="bg-bvred border-2 border-bvblack p-2 hover:bg-bvblack text-white">🗑️</button>
                                             </div>
                                         </div>
                                         <h3 className="font-display text-xl uppercase leading-tight mb-2">{menu.Nama}</h3>
-                                        <p className="font-bold text-bvred text-xl mb-4">Rp{parseInt(menu.Harga).toLocaleString('id-ID')}</p>
+                                        <p className="font-bold text-bvred text-xl mb-4">
+                                            Rp{(parseInt(menu.Harga, 10) || 0).toLocaleString('id-ID')}
+                                        </p>
                                         <div className="mt-auto bg-bvcream border-4 border-bvblack p-2 flex items-center">
                                             <span className="font-bold mr-2">STOK:</span>
-                                            <input type="number" defaultValue={menu.Stok} onBlur={(e) => {
-                                                fetch('/api/gas', { method:'POST', body: JSON.stringify({action: 'updateStok', id: menu.ID, stokBaru: e.target.value, pin})});
-                                            }} className="w-full bg-transparent font-bold text-lg focus:outline-none" />
+                                            <input
+                                                key={`${menu.ID}-${menu.Stok}`}
+                                                type="number"
+                                                min="0"
+                                                defaultValue={menu.Stok}
+                                                onBlur={async (e) => {
+                                                    const val = parseInt(e.target.value, 10);
+                                                    if (Number.isNaN(val) || val < 0) {
+                                                        e.target.value = menu.Stok;
+                                                        return;
+                                                    }
+                                                    if (String(val) === String(menu.Stok)) return;
+                                                    try {
+                                                        const res = await fetch('/api/gas', {
+                                                            method: 'POST',
+                                                            headers: { 'Content-Type': 'application/json' },
+                                                            body: JSON.stringify({ action: 'updateStok', id: menu.ID, stokBaru: val, pin })
+                                                        });
+                                                        const data = await res.json();
+                                                        if (data.result !== 'success') {
+                                                            alert(data.message || 'Gagal memperbarui stok.');
+                                                        }
+                                                        await fetchData(pin, { silent: true });
+                                                    } catch {
+                                                        alert('Koneksi gagal saat memperbarui stok.');
+                                                        e.target.value = menu.Stok;
+                                                    }
+                                                }}
+                                                className="w-full bg-transparent font-bold text-lg focus:outline-none"
+                                            />
                                         </div>
                                     </div>
                                 ))}
@@ -522,18 +968,18 @@ export default function AdminDashboard() {
 
             {/* Modal Tambah/Edit Menu */}
             {showModal && (
-                <div className="fixed inset-0 bg-bvblack bg-opacity-70 z-50 flex items-center justify-center p-4">
+                <div className="fixed inset-0 bg-bvblack/70 z-50 flex items-center justify-center p-4">
                     <div className="bg-white border-4 border-bvblack shadow-brutal-lg p-6 w-full max-w-md">
                         <h3 className="text-3xl font-display uppercase mb-6">{editId ? 'EDIT MENU' : 'MENU BARU'}</h3>
                         <form onSubmit={simpanMenu} className="space-y-4 font-bold">
-                            <input type="text" required placeholder="NAMA MENU" value={formMenu.nama} onChange={e=>setFormMenu({...formMenu, nama: e.target.value})} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none" />
-                            <input type="text" required placeholder="DESKRIPSI" value={formMenu.deskripsi} onChange={e=>setFormMenu({...formMenu, deskripsi: e.target.value})} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none" />
+                            <input type="text" required placeholder="NAMA MENU" value={formMenu.nama} onChange={e => setFormMenu({ ...formMenu, nama: e.target.value })} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none" />
+                            <input type="text" required placeholder="DESKRIPSI" value={formMenu.deskripsi} onChange={e => setFormMenu({ ...formMenu, deskripsi: e.target.value })} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none" />
                             <div className="flex gap-4">
-                                <input type="number" required placeholder="HARGA" value={formMenu.harga} onChange={e=>setFormMenu({...formMenu, harga: e.target.value})} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none" />
-                                <input type="number" required placeholder="STOK" value={formMenu.stok} onChange={e=>setFormMenu({...formMenu, stok: e.target.value})} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none" />
+                                <input type="number" min="0" required placeholder="HARGA" value={formMenu.harga} onChange={e => setFormMenu({ ...formMenu, harga: e.target.value })} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none" />
+                                <input type="number" min="0" required placeholder="STOK" value={formMenu.stok} onChange={e => setFormMenu({ ...formMenu, stok: e.target.value })} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none" />
                             </div>
-                            <input type="text" placeholder="URL GAMBAR (Postimg.cc / GDrive)" value={formMenu.gambar} onChange={e=>setFormMenu({...formMenu, gambar: e.target.value})} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none" />
-                            
+                            <input type="text" placeholder="URL GAMBAR (Postimg.cc / GDrive)" value={formMenu.gambar} onChange={e => setFormMenu({ ...formMenu, gambar: e.target.value })} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none" />
+
                             <div className="flex gap-4 mt-6">
                                 <button type="button" onClick={() => setShowModal(false)} className="flex-1 border-4 border-bvblack p-3 hover:bg-bvcream">BATAL</button>
                                 <button type="submit" disabled={isSaving} className="flex-1 bg-bvred text-white border-4 border-bvblack p-3 font-display uppercase hover:bg-bvblack disabled:opacity-50">
@@ -541,6 +987,110 @@ export default function AdminDashboard() {
                                 </button>
                             </div>
                         </form>
+                    </div>
+                </div>
+            )}
+
+            {/* Modal Preview Bukti Pembayaran + Verifikasi Langsung */}
+            {selectedBukti && (
+                <div
+                    className="fixed inset-0 bg-bvblack/80 z-50 flex items-center justify-center p-4"
+                    onClick={() => setSelectedBukti(null)}
+                >
+                    <div
+                        className="bg-white border-4 border-bvblack shadow-brutal-lg p-6 w-full max-w-lg max-h-[90vh] flex flex-col"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className="flex justify-between items-start border-b-4 border-bvblack pb-3 mb-4 gap-3">
+                            <div className="flex-1">
+                                <h3 className="text-2xl font-display uppercase leading-tight">{selectedBukti.nama}</h3>
+                                <p className="text-sm font-bold text-gray-600 mt-1">
+                                    {selectedBukti.orderId ? `${selectedBukti.orderId} • ` : ''}Kloter {selectedBukti.kloter} • Harus Bayar: <span className="text-bvred text-base">Rp{selectedBukti.total.toLocaleString('id-ID')}</span>
+                                </p>
+                                <p className="text-xs font-bold text-bvblack bg-bvcream border-2 border-bvblack px-2 py-1 mt-2">
+                                    📦 {selectedBukti.detail || '-'}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setSelectedBukti(null)}
+                                className="bg-bvred text-white border-2 border-bvblack px-3 py-1 font-display hover:bg-bvblack shrink-0"
+                            >
+                                X
+                            </button>
+                        </div>
+
+                        <div className="flex-1 overflow-y-auto bg-bvcream border-4 border-bvblack p-2 flex items-center justify-center min-h-[200px]">
+                            {!buktiGagalLoad && currentBuktiSrc ? (
+                                <img
+                                    src={currentBuktiSrc}
+                                    alt={`Bukti Bayar ${selectedBukti.nama}`}
+                                    referrerPolicy="no-referrer"
+                                    onError={() => {
+                                        if (buktiSrcIndex < buktiCandidates.length - 1) {
+                                            setBuktiSrcIndex(prev => prev + 1);
+                                        } else {
+                                            setBuktiGagalLoad(true);
+                                        }
+                                    }}
+                                    className="max-h-[48vh] object-contain bg-white"
+                                />
+                            ) : (
+                                <div className="text-center p-4 space-y-3">
+                                    <p className="text-xs font-bold text-gray-700">
+                                        Pratinjau gambar Google Drive gagal dimuat di browser ini.
+                                    </p>
+                                    <button
+                                        type="button"
+                                        onClick={() => { setBuktiSrcIndex(0); setBuktiGagalLoad(false); }}
+                                        className="bg-bvyellow border-2 border-bvblack px-3 py-1.5 text-xs font-display uppercase"
+                                    >
+                                        🔄 MUAT ULANG GAMBAR
+                                    </button>
+                                </div>
+                            )}
+                        </div>
+
+                        {(selectedBukti.status === 'MENUNGGU_VERIFIKASI' || selectedBukti.status === 'MENUNGGU_BAYAR') && selectedBukti.orderId && (
+                            <div className="mt-4 flex gap-3">
+                                <button
+                                    type="button"
+                                    disabled={verifyingId === selectedBukti.orderId}
+                                    onClick={() => handleVerifikasi(selectedBukti.orderId, 'BERHASIL')}
+                                    className="flex-1 bg-green-500 text-white border-4 border-bvblack py-3 font-display uppercase text-sm shadow-[3px_3px_0_0_#111] hover:bg-green-600 disabled:opacity-50 transition-colors"
+                                >
+                                    {verifyingId === selectedBukti.orderId ? 'MEMPROSES...' : '✓ TERIMA LUNAS'}
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={verifyingId === selectedBukti.orderId}
+                                    onClick={() => handleVerifikasi(selectedBukti.orderId, 'DITOLAK')}
+                                    className="flex-1 bg-bvred text-white border-4 border-bvblack py-3 font-display uppercase text-sm shadow-[3px_3px_0_0_#111] hover:bg-bvblack disabled:opacity-50 transition-colors"
+                                >
+                                    {verifyingId === selectedBukti.orderId ? 'MEMPROSES...' : '✕ TOLAK & RESTOCK'}
+                                </button>
+                            </div>
+                        )}
+
+                        <div className="mt-3 flex gap-3">
+                            {buktiFullUrl && (
+                                <a
+                                    href={buktiFullUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="flex-1 bg-bvyellow text-bvblack border-4 border-bvblack py-2.5 text-center font-display uppercase text-sm shadow-[3px_3px_0_0_#111] hover:bg-bvblack hover:text-white transition-colors"
+                                >
+                                    BUKA DI GOOGLE DRIVE ↗
+                                </a>
+                            )}
+                            <button
+                                type="button"
+                                onClick={() => setSelectedBukti(null)}
+                                className="px-6 bg-white border-4 border-bvblack py-2.5 font-display uppercase text-sm hover:bg-bvcream"
+                            >
+                                TUTUP
+                            </button>
+                        </div>
                     </div>
                 </div>
             )}

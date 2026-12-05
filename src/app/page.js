@@ -1,11 +1,19 @@
 "use client";
 import { useState, useEffect, useRef } from 'react';
+import { useRouter } from 'next/navigation';
+import Link from 'next/link';
 
 export default function Home() {
+    const router = useRouter();
+
+    // Catalog & Cart States
     const [menuProduk, setMenuProduk] = useState([]);
     const [cart, setCart] = useState([]);
-    const [isCartLoaded, setIsCartLoaded] = useState(false); // <-- Gembok Pengaman LocalStorage
+    const [isCartLoaded, setIsCartLoaded] = useState(false);
     const [loading, setLoading] = useState(true);
+
+    // Banner Pesanan Aktif (Resume QRIS & Lacak Pengiriman)
+    const [activeOrder, setActiveOrder] = useState(null);
 
     // Form Checkout States
     const [nama, setNama] = useState('');
@@ -16,48 +24,107 @@ export default function Home() {
     const [koordinat, setKoordinat] = useState('');
     const [isProcessing, setIsProcessing] = useState(false);
 
-    // Waktu & Penguncian Kloter
-    const [jamSekarang, setJamSekarang] = useState(0);
+    // Waktu & Penguncian Kloter (null agar tidak berkedip sebelum jam lokal terbaca)
+    const [jamSekarang, setJamSekarang] = useState(null);
 
     // Map States
     const [isMapOpen, setIsMapOpen] = useState(false);
+    const [mapStatus, setMapStatus] = useState('');
+    const [searchQuery, setSearchQuery] = useState('');
     const mapRef = useRef(null);
     const mapInstance = useRef(null);
     const markerInstance = useRef(null);
-    const [searchQuery, setSearchQuery] = useState('');
+    const lastAutoAddressRef = useRef('');
+
+    const sinkronkanMenuDanCart = (freshMenu) => {
+        setMenuProduk(freshMenu);
+        setCart(prev => prev
+            .map(cartItem => {
+                const terbaru = freshMenu.find(m => String(m.ID) === String(cartItem.ID));
+                if (!terbaru) return null;
+                const stokTersedia = parseInt(terbaru.Stok, 10) || 0;
+                if (stokTersedia <= 0) return null;
+                return {
+                    ...terbaru,
+                    qty: Math.min(Math.max(1, parseInt(cartItem.qty, 10) || 1), stokTersedia)
+                };
+            })
+            .filter(Boolean)
+        );
+    };
 
     useEffect(() => {
-        // Ambil waktu saat ini untuk mengunci kloter yang sudah lewat
+        // 1. Penguncian kloter berdasarkan jam lokal
         const currentHour = new Date().getHours();
         setJamSekarang(currentHour);
-        
-        // Auto-select kloter yang masih tersedia
-        if (currentHour < 12) setKloter('Zuhur');
-        else if (currentHour < 15) setKloter('Ashar');
-        else if (currentHour < 19) setKloter('Isya');
-        else setKloter(''); 
 
-        // 1. Tarik Data Keranjang Lama (Jika Ada)
-        const savedCart = JSON.parse(localStorage.getItem('mieJebewCart')) || [];
-        setCart(savedCart);
-        setIsCartLoaded(true); // Buka gembok setelah data lama ditarik
+        if (currentHour < 12) setKloter('Siang');
+        else if (currentHour < 15) setKloter('Sore');
+        else if (currentHour < 19) setKloter('Malam');
+        else setKloter('');
 
-        // Fetch Menu
+        // 2. Muat keranjang dari localStorage secara aman
+        try {
+            const savedCart = JSON.parse(localStorage.getItem('mieJebewCart')) || [];
+            if (Array.isArray(savedCart)) setCart(savedCart);
+        } catch {
+            localStorage.removeItem('mieJebewCart');
+        }
+        setIsCartLoaded(true);
+
+        // 3. Ambil katalog menu
         fetch('/api/gas?action=getMenu')
             .then(res => res.json())
             .then(data => {
-                if (data.result === 'success') setMenuProduk(data.data);
+                if (data.result === 'success' && Array.isArray(data.data)) {
+                    sinkronkanMenuDanCart(data.data);
+                }
                 setLoading(false);
             })
             .catch(() => setLoading(false));
+
+        // 4. Cek apakah ada pesanan QRIS / pengiriman yang masih aktif
+        const lastOrderId = localStorage.getItem('mieJebewLastOrder');
+        if (lastOrderId) {
+            fetch(`/api/gas?action=getOrderById&orderId=${encodeURIComponent(lastOrderId)}`)
+                .then(res => res.json())
+                .then(data => {
+                    if (data.result === 'success' && data.data) {
+                        const masihAktif =
+                            data.data.Status === 'MENUNGGU_BAYAR' ||
+                            data.data.Status === 'MENUNGGU_VERIFIKASI' ||
+                            (data.data.Status === 'BERHASIL' && data.data.StatusPengiriman !== 'SELESAI');
+
+                        if (masihAktif) {
+                            setActiveOrder(data.data);
+                        } else {
+                            localStorage.removeItem('mieJebewLastOrder');
+                        }
+                    } else if (data.message === 'Pesanan tidak ditemukan') {
+                        localStorage.removeItem('mieJebewLastOrder');
+                    }
+                })
+                .catch(() => {});
+        }
     }, []);
 
-    // 2. Simpan ke LocalStorage HANYA jika gembok sudah terbuka
+    // Simpan keranjang hanya setelah data awal selesai dibaca
     useEffect(() => {
         if (isCartLoaded) {
             localStorage.setItem('mieJebewCart', JSON.stringify(cart));
         }
     }, [cart, isCartLoaded]);
+
+    // Cleanup instance Leaflet saat komponen dilepas
+    useEffect(() => {
+        return () => {
+            if (mapInstance.current) {
+                mapInstance.current.remove();
+                mapInstance.current = null;
+                markerInstance.current = null;
+            }
+        };
+    }, []);
 
     const formatImg = (url) => {
         if (!url || url.trim() === "") return "";
@@ -70,56 +137,87 @@ export default function Home() {
 
     // --- LOGIKA KERANJANG ---
     const addToCart = (produk) => {
+        const produkTerbaru = menuProduk.find(m => String(m.ID) === String(produk.ID)) || produk;
+        const maksStok = parseInt(produkTerbaru.Stok, 10) || 0;
+
+        if (maksStok <= 0) {
+            alert(`Stok ${produkTerbaru.Nama} sudah habis.`);
+            return;
+        }
+
+        const existing = cart.find(item => String(item.ID) === String(produkTerbaru.ID));
+        if (existing && existing.qty >= maksStok) {
+            alert(`Maksimal ${maksStok} porsi.`);
+            return;
+        }
+
         setCart(prev => {
-            const existing = prev.find(item => item.ID === produk.ID);
-            if (existing) {
-                if (existing.qty >= parseInt(produk.Stok)) {
-                    alert(`Maksimal ${produk.Stok} porsi.`);
-                    return prev;
-                }
-                return prev.map(item => item.ID === produk.ID ? { ...item, qty: item.qty + 1 } : item);
+            const itemAda = prev.find(item => String(item.ID) === String(produkTerbaru.ID));
+            if (itemAda) {
+                return prev.map(item =>
+                    String(item.ID) === String(produkTerbaru.ID)
+                        ? { ...produkTerbaru, qty: Math.min(item.qty + 1, maksStok) }
+                        : item
+                );
             }
-            return [...prev, { ...produk, qty: 1 }];
+            return [...prev, { ...produkTerbaru, qty: 1 }];
         });
     };
 
     const minCart = (id) => {
         setCart(prev => {
-            const existing = prev.find(item => item.ID === id);
+            const existing = prev.find(item => String(item.ID) === String(id));
+            if (!existing) return prev;
             if (existing.qty > 1) {
-                return prev.map(item => item.ID === id ? { ...item, qty: item.qty - 1 } : item);
+                return prev.map(item => String(item.ID) === String(id) ? { ...item, qty: item.qty - 1 } : item);
             }
-            return prev.filter(item => item.ID !== id);
+            return prev.filter(item => String(item.ID) !== String(id));
         });
     };
 
-    const totalRupiah = cart.reduce((sum, item) => sum + (parseInt(item.Harga) * item.qty), 0);
-    const totalItems = cart.reduce((sum, item) => sum + item.qty, 0);
+    const totalRupiah = cart.reduce((sum, item) => sum + ((parseInt(item.Harga, 10) || 0) * item.qty), 0);
+    const totalItems = cart.reduce((sum, item) => sum + (parseInt(item.qty, 10) || 0), 0);
 
     // --- LOGIKA PETA (Leaflet, GPS, Search) ---
-    const handleBukaPeta = () => {
-        setIsMapOpen(true);
-        setTimeout(() => {
-            if (typeof window !== 'undefined' && window.L && !mapInstance.current) {
-                const map = window.L.map(mapRef.current).setView([0.5401, 123.0595], 14);
-                window.L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
-                const mark = window.L.marker([0.5401, 123.0595], { draggable: true }).addTo(map);
-                
-                mark.on('dragend', () => terjemahkanKoordinat(mark.getLatLng().lat, mark.getLatLng().lng));
-                map.on('click', (e) => { mark.setLatLng(e.latlng); terjemahkanKoordinat(e.latlng.lat, e.latlng.lng); });
-                
-                mapInstance.current = map;
-                markerInstance.current = mark;
+    const terjemahkanKoordinat = async (lat, lng) => {
+        setKoordinat(`${lat},${lng}`);
+        setMapStatus("Menerjemahkan nama jalan...");
+        let hasilJalan = `Titik Koordinat: ${lat}, ${lng}`;
 
-                handleGpsSaya();
+        try {
+            const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}`);
+            const data = await res.json();
+            if (data.display_name) hasilJalan = data.display_name;
+        } catch {
+            // Fallback tetap menggunakan titik koordinat
+        }
+
+        setAlamat(prev => {
+            let teksPatokan = "";
+            if (prev.includes("[Patokan:")) {
+                teksPatokan = "\n" + prev.substring(prev.indexOf("[Patokan:"));
+            } else if (
+                prev.trim() &&
+                prev.trim() !== lastAutoAddressRef.current &&
+                !prev.includes("Titik Koordinat:")
+            ) {
+                teksPatokan = "\n[Patokan: " + prev.trim() + "]";
             }
-        }, 300);
+            lastAutoAddressRef.current = hasilJalan;
+            return hasilJalan + teksPatokan;
+        });
+
+        setMapStatus("");
     };
 
     const handleGpsSaya = () => {
-        if (navigator.geolocation) {
-            setAlamat("Sedang mencari lokasi GPS Anda...");
-            navigator.geolocation.getCurrentPosition(pos => {
+        if (!navigator.geolocation) {
+            alert("Browser tidak mendukung GPS.");
+            return;
+        }
+        setMapStatus("Sedang mencari lokasi GPS Anda...");
+        navigator.geolocation.getCurrentPosition(
+            (pos) => {
                 const lat = pos.coords.latitude;
                 const lng = pos.coords.longitude;
                 if (mapInstance.current && markerInstance.current) {
@@ -127,16 +225,43 @@ export default function Home() {
                     markerInstance.current.setLatLng([lat, lng]);
                 }
                 terjemahkanKoordinat(lat, lng);
-            }, () => {
+            },
+            () => {
+                setMapStatus("");
                 alert("Akses lokasi ditolak atau tidak didukung.");
-                setAlamat("");
-            });
-        }
+            }
+        );
+    };
+
+    const handleBukaPeta = () => {
+        if (mapInstance.current) return;
+        setIsMapOpen(true);
+        setTimeout(() => {
+            if (typeof window === 'undefined' || !window.L) {
+                setMapStatus("Peta sedang dimuat, klik tombol Buka Peta sekali lagi.");
+                return;
+            }
+            if (mapRef.current && !mapInstance.current) {
+                const map = window.L.map(mapRef.current).setView([0.5401, 123.0595], 14);
+                window.L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+                const mark = window.L.marker([0.5401, 123.0595], { draggable: true }).addTo(map);
+
+                mark.on('dragend', () => terjemahkanKoordinat(mark.getLatLng().lat, mark.getLatLng().lng));
+                map.on('click', (e) => {
+                    mark.setLatLng(e.latlng);
+                    terjemahkanKoordinat(e.latlng.lat, e.latlng.lng);
+                });
+
+                mapInstance.current = map;
+                markerInstance.current = mark;
+                handleGpsSaya();
+            }
+        }, 300);
     };
 
     const handleCariLokasi = async () => {
-        if (!searchQuery) return;
-        setAlamat("Mencari area...");
+        if (!searchQuery.trim()) return;
+        setMapStatus("Mencari area di Gorontalo...");
         try {
             const res = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(searchQuery + ', Gorontalo')}`);
             const data = await res.json();
@@ -147,84 +272,145 @@ export default function Home() {
                     mapInstance.current.setView([lat, lng], 17);
                     markerInstance.current.setLatLng([lat, lng]);
                 }
-                terjemahkanKoordinat(lat, lng);
+                await terjemahkanKoordinat(lat, lng);
             } else {
                 alert(`Area "${searchQuery}" tidak ditemukan di Gorontalo.`);
-                setAlamat("");
+                setMapStatus("");
             }
-        } catch (err) {
+        } catch {
             alert("Gagal menghubungi server pencarian peta.");
-        }
-    };
-
-    const terjemahkanKoordinat = async (lat, lng) => {
-        setKoordinat(`${lat},${lng}`);
-        
-        const teksLama = alamat;
-        let teksPatokan = "";
-        if (teksLama.includes("[Patokan:")) {
-            teksPatokan = "\n" + teksLama.substring(teksLama.indexOf("[Patokan:"));
-        } else if (teksLama && !teksLama.includes("Titik Koordinat") && !teksLama.includes("Sedang mencari")) {
-            teksPatokan = "\n[Patokan: " + teksLama + "]";
-        }
-
-        setAlamat("Menerjemahkan nama jalan...");
-        try {
-            const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}`);
-            const data = await res.json();
-            setAlamat((data.display_name || `Titik Koordinat: ${lat}, ${lng}`) + teksPatokan);
-        } catch (err) {
-            setAlamat(`Titik Koordinat: ${lat}, ${lng}` + teksPatokan);
+            setMapStatus("");
         }
     };
 
     // --- LOGIKA CHECKOUT ---
     const handleCheckout = async (e) => {
         e.preventDefault();
-        if (cart.length === 0) return;
-        if (!kloter) {
+        if (isProcessing || cart.length === 0) return;
+
+        const jamSaatSubmit = new Date().getHours();
+        setJamSekarang(jamSaatSubmit);
+
+        if (jamSaatSubmit >= 19) {
+            setKloter('');
             alert("Maaf, semua kloter pengiriman untuk hari ini sudah tutup!");
             return;
         }
 
-        setIsProcessing(true);
-        setStatusPesan('Memproses pesanan...');
+        const kloterKadaluarsa =
+            (kloter === 'Siang' && jamSaatSubmit >= 12) ||
+            (kloter === 'Sore' && jamSaatSubmit >= 15);
 
+        if (kloterKadaluarsa) {
+            const kloterBerikutnya = jamSaatSubmit < 15 ? 'Sore' : 'Malam';
+            setKloter(kloterBerikutnya);
+            alert(`Maaf, Kloter ${kloter} sudah ditutup. Pilihan otomatis dipindahkan ke Kloter ${kloterBerikutnya}, silakan periksa lalu klik pesan kembali.`);
+            return;
+        }
+
+        if (!kloter) {
+            alert("Silakan pilih kloter pengiriman terlebih dahulu.");
+            return;
+        }
+
+        if (!nama.trim() || !noHp.trim() || !alamat.trim()) {
+            alert("Nama, nomor WhatsApp, dan alamat wajib diisi.");
+            return;
+        }
+
+        const digitHp = noHp.replace(/\D/g, '');
+        if (digitHp.length < 9 || digitHp.length > 15) {
+            alert("Masukkan nomor WhatsApp yang valid (minimal 9 digit angka).");
+            return;
+        }
+
+        setIsProcessing(true);
+        setStatusPesan('Mengunci stok & membuat tagihan QRIS...');
         const detailStr = cart.map(item => `${item.qty}x ${item.Nama}`).join(", ");
-        
+        const alamatLengkap = koordinat
+            ? `${alamat.trim()}\n📍 Maps: https://www.google.com/maps/search/?api=1&query=${koordinat}`
+            : alamat.trim();
+
         try {
             const res = await fetch('/api/gas', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     action: 'checkout',
-                    nama, noHp, alamat, kloter, totalHarga: totalRupiah,
-                    detailPesanan: detailStr, items: cart
+                    nama: nama.trim(),
+                    noHp: noHp.trim(),
+                    alamat: alamatLengkap,
+                    kloter,
+                    totalHarga: totalRupiah,
+                    detailPesanan: detailStr,
+                    items: cart
                 })
             });
             const data = await res.json();
-            
-            if(data.result === 'success'){
-                setStatusPesan('Berhasil! Buka WhatsApp...');
-                const linkMaps = koordinat ? `\n📍 *Lokasi Maps:*\nhttps://www.google.com/maps/search/?api=1&query=${koordinat}` : '';
-                const waText = `Halo admin Mie Jebew, saya pesan:\n\nNama: ${nama}\nNo. HP: ${noHp}\nKloter: ${kloter}\nPesanan: ${detailStr}\nTotal: Rp${totalRupiah.toLocaleString('id-ID')}\n\n*Alamat:*\n${alamat}${linkMaps}`;
-                
-                setTimeout(() => {
-                    setCart([]);
-                    window.location.href = `https://wa.me/6287759388358?text=${encodeURIComponent(waText)}`;
-                    setIsProcessing(false);
-                }, 1000);
+
+            if (data.result === 'success' && data.orderId) {
+                localStorage.setItem('mieJebewLastOrder', data.orderId);
+                setCart([]);
+                router.push(`/bayar/${data.orderId}`);
             } else {
-                throw new Error("Gagal di server");
+                setStatusPesan(data.message || 'Gagal membuat pesanan.');
+                setIsProcessing(false);
+                fetch('/api/gas?action=getMenu')
+                    .then(r => r.json())
+                    .then(menuRes => {
+                        if (menuRes.result === 'success' && Array.isArray(menuRes.data)) {
+                            sinkronkanMenuDanCart(menuRes.data);
+                        }
+                    })
+                    .catch(() => {});
             }
-        } catch (err) {
+        } catch {
             setStatusPesan('Gagal. Periksa koneksi internet Anda.');
             setIsProcessing(false);
         }
     };
 
+    const dismissBanner = () => {
+        setActiveOrder(null);
+    };
+
+    const getBannerInfo = (order) => {
+        if (order.Status === 'MENUNGGU_BAYAR') {
+            return {
+                badge: '⏳ BELUM DIBAYAR',
+                badgeClass: 'bg-bvred text-white',
+                desc: 'Selesaikan pembayaran QRIS sebelum waktu habis agar stok tidak hangus.',
+                cta: 'LANJUT BAYAR →'
+            };
+        }
+        if (order.Status === 'MENUNGGU_VERIFIKASI') {
+            return {
+                badge: '🔍 SEDANG DIVERIFIKASI',
+                badgeClass: 'bg-bvblack text-bvyellow',
+                desc: 'Bukti transfer Anda sedang dicek oleh admin. Pantau statusnya di sini.',
+                cta: 'CEK STATUS →'
+            };
+        }
+        const statusKirim = order.StatusPengiriman || 'DIPROSES';
+        const mapKirim = {
+            DIPROSES: { badge: '🍳 SEDANG DIMASAK', desc: 'Pembayaran lunas! Pesanan Anda sedang disiapkan di dapur.' },
+            DIKEMAS: { badge: '📦 SUDAH DIKEMAS', desc: 'Pesanan sudah siap dan menunggu diambil kurir.' },
+            DIKIRIM: { badge: '🛵 SEDANG DIANTAR', desc: 'Kurir sedang menuju alamat tujuan Anda. Mohon standby ya!' }
+        };
+        const info = mapKirim[statusKirim] || mapKirim.DIPROSES;
+        return {
+            badge: info.badge,
+            badgeClass: 'bg-green-400 text-bvblack',
+            desc: info.desc,
+            cta: 'LACAK PESANAN →'
+        };
+    };
+
+    const bannerInfo = activeOrder ? getBannerInfo(activeOrder) : null;
+
     return (
         <>
+            {/* NAVBAR */}
             <nav className="bg-bvcream border-b-4 border-bvblack fixed w-full z-50 top-0 transition-all">
                 <div className="max-w-7xl mx-auto px-6 py-4 flex justify-between items-center">
                     <div className="flex items-center gap-3">
@@ -242,7 +428,41 @@ export default function Home() {
                 </div>
             </nav>
 
-            <header className="pt-32 pb-16 px-6 max-w-7xl mx-auto flex flex-col md:flex-row items-center gap-12 relative">
+            {/* BANNER OTOMATIS KEMBALI KE PEMBAYARAN / LACAK PESANAN */}
+            {activeOrder && bannerInfo && (
+                <div className="pt-24 px-6 max-w-7xl mx-auto">
+                    <div className="bg-bvyellow border-4 border-bvblack shadow-brutal p-4 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+                        <div>
+                            <span className={`inline-block text-xs font-display px-2 py-0.5 border-2 border-bvblack uppercase mb-1 ${bannerInfo.badgeClass}`}>
+                                {bannerInfo.badge}
+                            </span>
+                            <p className="font-display text-lg uppercase leading-tight">
+                                Pesanan {activeOrder.OrderID} (Rp{(parseInt(activeOrder.TotalHarga, 10) || 0).toLocaleString('id-ID')})
+                            </p>
+                            <p className="text-xs font-bold text-gray-800">{bannerInfo.desc}</p>
+                        </div>
+                        <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
+                            <Link
+                                href={`/bayar/${activeOrder.OrderID}`}
+                                className="flex-1 sm:flex-none text-center bg-bvblack text-white border-4 border-bvblack px-5 py-2.5 font-display text-sm uppercase shadow-[3px_3px_0_0_#FF2A2A] hover:bg-bvred transition-colors"
+                            >
+                                {bannerInfo.cta}
+                            </Link>
+                            <button
+                                type="button"
+                                onClick={dismissBanner}
+                                aria-label="Tutup pengingat"
+                                className="bg-white border-4 border-bvblack px-3 py-2.5 font-display text-sm hover:bg-bvcream"
+                            >
+                                ✕
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* HERO SECTION */}
+            <header className={`${activeOrder ? 'pt-10' : 'pt-32'} pb-16 px-6 max-w-7xl mx-auto flex flex-col md:flex-row items-center gap-12 relative`}>
                 <div className="md:w-1/2 space-y-8 text-center md:text-left z-10">
                     <div className="inline-block bg-bvyellow border-2 border-bvblack px-4 py-1 font-bold text-bvblack shadow-[3px_3px_0px_0px_#111] transform -rotate-2">
                         🌶️ THE SPICIEST IN TOWN
@@ -278,22 +498,27 @@ export default function Home() {
                 </div>
             </div>
 
+            {/* KATALOG MENU */}
             <section id="menu-section" className="py-20 bg-bvcream">
                 <div className="max-w-7xl mx-auto px-6">
                     <div className="mb-16 flex flex-col items-center">
                         <h3 className="text-5xl md:text-6xl font-display text-bvblack uppercase text-center">MENU KAMI</h3>
                         <div className="h-2 w-32 bg-bvred border-2 border-bvblack mt-6 shadow-[2px_2px_0_0_#111]"></div>
                     </div>
-                    
+
                     {loading ? (
                         <div className="text-center py-10 font-bold uppercase text-xl animate-pulse">MEMUAT KATALOG...</div>
+                    ) : menuProduk.length === 0 ? (
+                        <div className="text-center py-10 bg-white border-4 border-bvblack shadow-brutal font-bold uppercase">
+                            Menu belum tersedia atau gagal dimuat. Coba refresh halaman.
+                        </div>
                     ) : (
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-10">
                             {menuProduk.map(produk => {
-                                const stok = parseInt(produk.Stok) || 0;
+                                const stok = parseInt(produk.Stok, 10) || 0;
                                 const isHabis = stok <= 0;
                                 const imgUrl = produk.Gambar ? formatImg(produk.Gambar) : 'https://placehold.co/400x300?text=Mie+Jebew';
-                                
+
                                 return (
                                     <div key={produk.ID} className="bg-white border-4 border-bvblack p-4 flex flex-col justify-between overflow-hidden shadow-brutal hover:shadow-brutal-hover hover:translate-y-1 hover:translate-x-1 transition-all duration-200 group">
                                         <div className="w-full h-56 border-4 border-bvblack overflow-hidden mb-5 relative bg-bvcream">
@@ -306,7 +531,7 @@ export default function Home() {
                                             <h3 className="font-display text-2xl uppercase text-bvblack leading-tight mb-2">{produk.Nama}</h3>
                                             <p className="text-sm font-bold text-gray-600 mb-4 border-l-4 border-bvred pl-3 line-clamp-2">{produk.Deskripsi}</p>
                                             <div className="mt-auto">
-                                                <p className="font-display text-3xl text-bvred mb-4" style={{textShadow: "1px 1px 0px #111"}}>Rp{parseInt(produk.Harga).toLocaleString('id-ID')}</p>
+                                                <p className="font-display text-3xl text-bvred mb-4" style={{textShadow: "1px 1px 0px #111"}}>Rp{(parseInt(produk.Harga, 10) || 0).toLocaleString('id-ID')}</p>
                                             </div>
                                         </div>
                                         <div className="mt-auto">
@@ -317,13 +542,14 @@ export default function Home() {
                                             )}
                                         </div>
                                     </div>
-                                )
+                                );
                             })}
                         </div>
                     )}
                 </div>
             </section>
 
+            {/* CHECKOUT SECTION */}
             <section id="cart-section" className="py-20 bg-white border-t-4 border-bvblack">
                 <div className="max-w-6xl mx-auto px-6">
                     <div className="mb-12"><h3 className="text-5xl md:text-6xl font-display text-bvblack uppercase">CHECKOUT.</h3></div>
@@ -335,11 +561,11 @@ export default function Home() {
                                 {cart.length === 0 ? (
                                     <p className="text-bvblack font-bold text-center py-10 uppercase">KOSONG. AYO PESAN!</p>
                                 ) : (
-                                    cart.map((item, idx) => (
-                                        <div key={idx} className="flex justify-between items-center bg-white p-4 border-4 border-bvblack shadow-[2px_2px_0_0_#111] mb-3">
+                                    cart.map((item) => (
+                                        <div key={item.ID} className="flex justify-between items-center bg-white p-4 border-4 border-bvblack shadow-[2px_2px_0_0_#111] mb-3">
                                             <div className="flex-1">
                                                 <p className="text-sm font-bold text-bvblack">{item.Nama}</p>
-                                                <p className="text-xs font-bold text-bvred">Rp{parseInt(item.Harga).toLocaleString('id-ID')}</p>
+                                                <p className="text-xs font-bold text-bvred">Rp{(parseInt(item.Harga, 10) || 0).toLocaleString('id-ID')}</p>
                                             </div>
                                             <div className="flex items-center border-2 border-bvblack bg-white">
                                                 <button type="button" onClick={() => minCart(item.ID)} className="px-3 py-1 font-bold hover:bg-gray-100">-</button>
@@ -353,7 +579,7 @@ export default function Home() {
                             <div className="mt-6 pt-6 border-t-4 border-bvblack">
                                 <div className="flex justify-between items-center text-2xl font-display uppercase">
                                     <span>TOTAL:</span>
-                                    <span className="text-bvred" style={{textShadow: "2px 2px 0px #111, -1px -1px 0px #111, 1px -1px 0px #111, -1px 1px 0px #111, 1px 1px 0px #111"}}>Rp{totalRupiah.toLocaleString('id-ID')}</span>
+                                    <span className="text-bvred" style={{textShadow: "2px 2px 0px #111, -1px -1px 0px #111, 1px -1px 0px #111, -1px 1px 0px #111, 1px 1px 0px #111"}}>Rp{(totalRupiah || 0).toLocaleString('id-ID')}</span>
                                 </div>
                             </div>
                         </div>
@@ -363,60 +589,104 @@ export default function Home() {
                             <form onSubmit={handleCheckout} className="space-y-6">
                                 <div>
                                     <label className="block text-xl font-display uppercase mb-2">SIAPA NAMA KAMU?</label>
-                                    <input type="text" required placeholder="NAMA LENGKAP" value={nama} onChange={(e)=>setNama(e.target.value)} className="w-full bg-bvcream border-4 border-bvblack p-4 font-bold focus:bg-white focus:outline-none shadow-[4px_4px_0_0_#111]" />
+                                    <input
+                                        type="text"
+                                        required
+                                        placeholder="NAMA LENGKAP"
+                                        value={nama}
+                                        onChange={(e) => setNama(e.target.value)}
+                                        className="w-full bg-bvcream border-4 border-bvblack p-4 font-bold focus:bg-white focus:outline-none shadow-[4px_4px_0_0_#111]"
+                                    />
                                 </div>
                                 <div>
                                     <label className="block text-xl font-display uppercase mb-2">NOMOR WHATSAPP</label>
-                                    <input 
-                                        type="tel" 
-                                        required 
-                                        placeholder="CONTOH: 0853436..." 
-                                        value={noHp} 
-                                        onChange={(e)=>setNoHp(e.target.value)} 
-                                        className="w-full bg-bvcream border-4 border-bvblack p-4 font-bold focus:bg-white focus:outline-none shadow-[4px_4px_0_0_#111]" 
+                                    <input
+                                        type="tel"
+                                        required
+                                        placeholder="CONTOH: 0853436..."
+                                        value={noHp}
+                                        onChange={(e) => setNoHp(e.target.value)}
+                                        className="w-full bg-bvcream border-4 border-bvblack p-4 font-bold focus:bg-white focus:outline-none shadow-[4px_4px_0_0_#111]"
                                     />
                                 </div>
                                 <div>
                                     <label className="block text-xl font-display uppercase mb-2">KIRIM KE MANA?</label>
-                                    <button type="button" onClick={handleBukaPeta} className="w-full bg-bvblack text-white border-4 border-bvblack py-3 font-display uppercase hover:bg-bvred flex justify-center items-center gap-2 mb-4 shadow-[4px_4px_0_0_#111]">
+                                    <button
+                                        type="button"
+                                        onClick={handleBukaPeta}
+                                        className="w-full bg-bvblack text-white border-4 border-bvblack py-3 font-display uppercase hover:bg-bvred flex justify-center items-center gap-2 mb-4 shadow-[4px_4px_0_0_#111]"
+                                    >
                                         <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"></path><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
-                                        BUKA PETA LOKASI
+                                        {isMapOpen ? 'PETA LOKASI AKTIF' : 'BUKA PETA LOKASI'}
                                     </button>
-                                    
+
                                     {isMapOpen && (
                                         <div className="flex-col gap-3 mb-4 bg-bvyellow p-4 border-4 border-bvblack shadow-[4px_4px_0_0_#111] flex">
-                                            <div className="flex flex-col sm:flex-row gap-3 z-10 mb-2">
+                                            <div className="flex flex-col sm:flex-row gap-3 z-10">
                                                 <div className="flex-1 flex gap-2">
-                                                    <input type="text" value={searchQuery} onChange={(e)=>setSearchQuery(e.target.value)} placeholder="CARI NAMA JALAN..." className="w-full border-4 border-bvblack p-2 font-bold focus:outline-none bg-white" />
-                                                    <button type="button" onClick={handleCariLokasi} className="bg-bvblack text-white px-6 font-display uppercase border-4 border-bvblack hover:bg-bvred transition-colors">Cari</button>
+                                                    <input
+                                                        type="text"
+                                                        value={searchQuery}
+                                                        onChange={(e) => setSearchQuery(e.target.value)}
+                                                        onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleCariLokasi(); } }}
+                                                        placeholder="CARI NAMA JALAN..."
+                                                        className="w-full border-4 border-bvblack p-2 font-bold focus:outline-none bg-white"
+                                                    />
+                                                    <button type="button" onClick={handleCariLokasi} className="bg-bvblack text-white px-6 font-display uppercase border-4 border-bvblack hover:bg-bvred transition-colors">
+                                                        Cari
+                                                    </button>
                                                 </div>
                                                 <button type="button" onClick={handleGpsSaya} className="bg-bvred text-white border-4 border-bvblack px-4 py-2 font-display uppercase hover:bg-bvblack transition-colors shrink-0">
                                                     GPS SAYA
                                                 </button>
                                             </div>
+                                            {mapStatus && (
+                                                <p className="text-xs font-bold uppercase bg-white border-2 border-bvblack px-3 py-1.5 animate-pulse">
+                                                    📡 {mapStatus}
+                                                </p>
+                                            )}
                                             <div id="mapContainer" ref={mapRef} className="w-full h-64 border-4 border-bvblack z-0 bg-gray-200"></div>
                                         </div>
                                     )}
 
-                                    <textarea rows="3" placeholder="PATOKAN DETAIL RUMAH (Cth: Pagar hitam, depan masjid)" required value={alamat} onChange={(e)=>setAlamat(e.target.value)} className="w-full bg-bvcream border-4 border-bvblack p-4 font-bold focus:bg-white focus:outline-none shadow-[4px_4px_0_0_#111]"></textarea>
+                                    <textarea
+                                        rows="3"
+                                        placeholder="PATOKAN DETAIL RUMAH (Cth: Pagar hitam, depan masjid)"
+                                        required
+                                        value={alamat}
+                                        onChange={(e) => setAlamat(e.target.value)}
+                                        className="w-full bg-bvcream border-4 border-bvblack p-4 font-bold focus:bg-white focus:outline-none shadow-[4px_4px_0_0_#111]"
+                                    ></textarea>
                                 </div>
                                 <div>
                                     <label className="block text-xl font-display uppercase mb-2">PILIH KLOTER (HARI INI)</label>
-                                    
-                                    {jamSekarang >= 19 ? (
+
+                                    {jamSekarang === null ? (
+                                        <div className="bg-bvcream text-gray-500 font-bold p-4 border-4 border-bvblack uppercase">
+                                            Memuat jadwal kloter...
+                                        </div>
+                                    ) : jamSekarang >= 19 ? (
                                         <div className="bg-bvred text-white font-bold p-4 border-4 border-bvblack uppercase shadow-[4px_4px_0_0_#111]">
                                             Maaf, Semua Kloter Hari Ini Sudah Tutup!
                                         </div>
                                     ) : (
-                                        <select value={kloter} onChange={(e)=>setKloter(e.target.value)} className="w-full bg-bvcream border-4 border-bvblack p-4 font-bold focus:bg-white outline-none shadow-[4px_4px_0_0_#111]">
-                                            {jamSekarang < 12 && <option value="Zuhur">☀️ KLOTER ZUHUR (12:00 - 13:00)</option>}
-                                            {jamSekarang < 15 && <option value="Ashar">⛅ KLOTER ASHAR (15:00 - 16:00)</option>}
-                                            {jamSekarang < 19 && <option value="Isya">🌙 KLOTER ISYA (19:00 - 20:00)</option>}
+                                        <select
+                                            value={kloter}
+                                            onChange={(e) => setKloter(e.target.value)}
+                                            className="w-full bg-bvcream border-4 border-bvblack p-4 font-bold focus:bg-white outline-none shadow-[4px_4px_0_0_#111]"
+                                        >
+                                            {jamSekarang < 12 && <option value="Siang">☀️ KLOTER SIANG (12:00 - 13:00)</option>}
+                                            {jamSekarang < 15 && <option value="Sore">⛅ KLOTER SORE (15:00 - 16:00)</option>}
+                                            {jamSekarang < 19 && <option value="Malam">🌙 KLOTER MALAM (19:00 - 20:00)</option>}
                                         </select>
                                     )}
                                 </div>
-                                <button type="submit" disabled={isProcessing || cart.length === 0 || jamSekarang >= 19} className="w-full bg-bvred border-4 border-bvblack text-white font-display text-2xl uppercase py-5 mt-6 shadow-brutal-lg hover:translate-y-1 hover:translate-x-1 transition-all disabled:opacity-50">
-                                    {isProcessing ? 'MEMPROSES...' : 'GAS PESAN!'}
+                                <button
+                                    type="submit"
+                                    disabled={isProcessing || cart.length === 0 || jamSekarang === null || jamSekarang >= 19}
+                                    className="w-full bg-bvred border-4 border-bvblack text-white font-display text-2xl uppercase py-5 mt-6 shadow-brutal-lg hover:translate-y-1 hover:translate-x-1 transition-all disabled:opacity-50"
+                                >
+                                    {isProcessing ? 'MEMPROSES...' : 'LANJUT KE PEMBAYARAN QRIS'}
                                 </button>
                                 {statusPesan && <div className="mt-4 text-center font-bold text-lg p-4 border-4 border-bvblack bg-bvyellow uppercase">{statusPesan}</div>}
                             </form>
