@@ -1,6 +1,8 @@
 "use client";
 import { useState, useEffect, useCallback } from 'react';
 
+const AUTH_STORAGE_KEY = 'mieJebewKurirAuth';
+
 const STATUS_BADGE = {
     DIPROSES: { label: '🍳 SEDANG DIMASAK', cls: 'bg-gray-200 text-gray-700' },
     DIKEMAS: { label: '📦 SIAP DIAMBIL', cls: 'bg-green-300 text-bvblack' },
@@ -14,22 +16,38 @@ const normalizeStatusKirim = (raw) => {
 };
 
 export default function KurirDashboard() {
-    // State Login
-    const [pin, setPin] = useState('');
+    // State Autentikasi
+    const [token, setToken] = useState('');
+    const [currentUser, setCurrentUser] = useState(null);
     const [isLoggedIn, setIsLoggedIn] = useState(false);
-    const [loginError, setLoginError] = useState('');
-    const [isVerifying, setIsVerifying] = useState(false);
+
+    // State Form Login & Lupa Sandi
+    const [authMode, setAuthMode] = useState('login'); // 'login' | 'forgot-email' | 'forgot-otp'
+    const [username, setUsername] = useState('');
+    const [password, setPassword] = useState('');
+    const [resetEmail, setResetEmail] = useState('');
+    const [resetOtp, setResetOtp] = useState('');
+    const [resetNewPass, setResetNewPass] = useState('');
+    const [resetConfirmPass, setResetConfirmPass] = useState('');
+    const [authError, setAuthError] = useState('');
+    const [authInfo, setAuthInfo] = useState('');
+    const [isAuthLoading, setIsAuthLoading] = useState(false);
+
+    // State Modal Ganti Sandi
+    const [showPasswordModal, setShowPasswordModal] = useState(false);
+    const [cpForm, setCpForm] = useState({ oldPassword: '', newPassword: '', confirmPassword: '' });
+    const [cpStatus, setCpStatus] = useState({ error: '', success: '' });
+    const [isChangingPass, setIsChangingPass] = useState(false);
 
     // State Data, Filter & Aksi
     const [pesananData, setPesananData] = useState([]);
     const [loadingData, setLoadingData] = useState(false);
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [fetchError, setFetchError] = useState('');
-    const [tabStatus, setTabStatus] = useState('aktif'); // 'aktif' | 'selesai'
+    const [tabStatus, setTabStatus] = useState('aktif');
     const [filterKloter, setFilterKloter] = useState('Semua');
     const [updatingOrderId, setUpdatingOrderId] = useState(null);
 
-    // === HELPER FORMAT WHATSAPP (MENDUKUNG AWALAN 0 DAN 8) ===
     const formatWA = (nomor) => {
         if (!nomor) return '';
         const no = String(nomor).replace(/\D/g, '');
@@ -39,7 +57,6 @@ export default function KurirDashboard() {
         return no;
     };
 
-    // === HELPER EKSTRAKSI LINK KOORDINAT GOOGLE MAPS ===
     const parseAlamatMaps = (rawAlamat) => {
         const teks = String(rawAlamat || '').trim();
         const mapsRegex = /(https?:\/\/(?:www\.)?(?:google\.com\/maps|maps\.google\.com|maps\.app\.goo\.gl)\S+)/i;
@@ -68,14 +85,33 @@ export default function KurirDashboard() {
         };
     };
 
-    // === FETCH DATA PESANAN KURIR (MENDUKUNG SILENT REFRESH) ===
-    const fetchPesanan = useCallback(async (pinKurir, { silent = false } = {}) => {
+    const forceLogout = useCallback((pesan = '') => {
+        sessionStorage.removeItem(AUTH_STORAGE_KEY);
+        setToken('');
+        setCurrentUser(null);
+        setIsLoggedIn(false);
+        setPesananData([]);
+        setShowPasswordModal(false);
+        setAuthMode('login');
+        if (pesan) setAuthError(pesan);
+    }, []);
+
+    // === FETCH DATA ===
+    const fetchPesanan = useCallback(async (activeToken, { silent = false } = {}) => {
+        const usedToken = activeToken ?? token;
+        if (!usedToken) return;
+
         if (silent) setIsRefreshing(true);
         else setLoadingData(true);
 
         try {
-            const res = await fetch(`/api/gas?action=getPesananKurir&pin=${encodeURIComponent(pinKurir)}`);
+            const res = await fetch(`/api/gas?action=getPesananKurir&token=${encodeURIComponent(usedToken)}`);
             const data = await res.json();
+
+            if (data.unauthorized) {
+                forceLogout('Sesi Anda telah berakhir. Silakan login kembali.');
+                return;
+            }
 
             if (data.result === 'success' && Array.isArray(data.data)) {
                 setPesananData([...data.data].reverse());
@@ -89,40 +125,199 @@ export default function KurirDashboard() {
             setLoadingData(false);
             setIsRefreshing(false);
         }
-    }, []);
+    }, [token, forceLogout]);
 
-    // Auto-polling tiap 30 detik agar sinyal "DIKEMAS" dari Admin langsung masuk
+    // Pulihkan sesi kurir dari sessionStorage
     useEffect(() => {
-        if (!isLoggedIn || !pin) return;
-        const poller = setInterval(() => {
-            fetchPesanan(pin, { silent: true });
-        }, 30000);
-        return () => clearInterval(poller);
-    }, [isLoggedIn, pin, fetchPesanan]);
-
-    // === LOGIN ===
-    const handleLogin = async (e) => {
-        e.preventDefault();
-        setIsVerifying(true);
-        setLoginError('');
         try {
-            const res = await fetch(`/api/gas?action=loginKurir&pin=${encodeURIComponent(pin)}`);
-            const data = await res.json();
-
-            if (data.result === 'success') {
+            const saved = JSON.parse(sessionStorage.getItem(AUTH_STORAGE_KEY) || 'null');
+            if (saved && saved.token && saved.user) {
+                setToken(saved.token);
+                setCurrentUser(saved.user);
                 setIsLoggedIn(true);
-                fetchPesanan(pin);
-            } else {
-                setLoginError('PIN KURIR SALAH!');
+                fetchPesanan(saved.token);
             }
         } catch {
-            setLoginError('Gagal menghubungi server!');
+            sessionStorage.removeItem(AUTH_STORAGE_KEY);
+        }
+    }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // Auto-polling 30 detik
+    useEffect(() => {
+        if (!isLoggedIn || !token) return;
+        const poller = setInterval(() => {
+            fetchPesanan(token, { silent: true });
+        }, 30000);
+        return () => clearInterval(poller);
+    }, [isLoggedIn, token, fetchPesanan]);
+
+    // === HANDLER AUTENTIKASI ===
+    const handleLogin = async (e) => {
+        e.preventDefault();
+        setIsAuthLoading(true);
+        setAuthError('');
+        setAuthInfo('');
+        try {
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'login',
+                    username: username.trim(),
+                    password,
+                    role: 'KURIR'
+                })
+            });
+            const data = await res.json();
+
+            if (data.result === 'success' && data.token) {
+                setToken(data.token);
+                setCurrentUser(data.user);
+                setIsLoggedIn(true);
+                setPassword('');
+                sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ token: data.token, user: data.user }));
+                fetchPesanan(data.token);
+            } else {
+                setAuthError(data.message || 'Username atau kata sandi salah!');
+            }
+        } catch {
+            setAuthError('Gagal menghubungi server!');
         } finally {
-            setIsVerifying(false);
+            setIsAuthLoading(false);
         }
     };
 
-    // === UPDATE STATUS PENGIRIMAN (2 ARAH KE ADMIN & PEMBELI) ===
+    const handleRequestReset = async (e) => {
+        e.preventDefault();
+        setIsAuthLoading(true);
+        setAuthError('');
+        setAuthInfo('');
+        try {
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'requestResetPassword',
+                    email: resetEmail.trim(),
+                    role: 'KURIR'
+                })
+            });
+            const data = await res.json();
+            if (data.result === 'success') {
+                setAuthInfo(data.message || 'Kode OTP dikirim ke email Anda.');
+                setAuthMode('forgot-otp');
+            } else {
+                setAuthError(data.message || 'Gagal mengirim OTP.');
+            }
+        } catch {
+            setAuthError('Koneksi gagal saat meminta OTP.');
+        } finally {
+            setIsAuthLoading(false);
+        }
+    };
+
+    const handleConfirmReset = async (e) => {
+        e.preventDefault();
+        setAuthError('');
+        setAuthInfo('');
+        if (resetNewPass.length < 6) {
+            setAuthError('Kata sandi baru minimal 6 karakter.');
+            return;
+        }
+        if (resetNewPass !== resetConfirmPass) {
+            setAuthError('Konfirmasi kata sandi tidak cocok.');
+            return;
+        }
+
+        setIsAuthLoading(true);
+        try {
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'confirmResetPassword',
+                    email: resetEmail.trim(),
+                    otp: resetOtp.trim(),
+                    newPassword: resetNewPass,
+                    role: 'KURIR'
+                })
+            });
+            const data = await res.json();
+            if (data.result === 'success') {
+                setAuthInfo('Kata sandi berhasil direset! Silakan login dengan sandi baru.');
+                setResetOtp('');
+                setResetNewPass('');
+                setResetConfirmPass('');
+                setAuthMode('login');
+            } else {
+                setAuthError(data.message || 'Gagal mereset kata sandi.');
+            }
+        } catch {
+            setAuthError('Koneksi gagal saat verifikasi OTP.');
+        } finally {
+            setIsAuthLoading(false);
+        }
+    };
+
+    const handleChangePassword = async (e) => {
+        e.preventDefault();
+        setCpStatus({ error: '', success: '' });
+        if (cpForm.newPassword.length < 6) {
+            setCpStatus({ error: 'Kata sandi baru minimal 6 karakter.', success: '' });
+            return;
+        }
+        if (cpForm.newPassword !== cpForm.confirmPassword) {
+            setCpStatus({ error: 'Konfirmasi kata sandi tidak cocok.', success: '' });
+            return;
+        }
+
+        setIsChangingPass(true);
+        try {
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'changePassword',
+                    token,
+                    oldPassword: cpForm.oldPassword,
+                    newPassword: cpForm.newPassword
+                })
+            });
+            const data = await res.json();
+            if (data.unauthorized) {
+                forceLogout('Sesi berakhir. Silakan login kembali.');
+                return;
+            }
+            if (data.result === 'success') {
+                if (data.token) {
+                    setToken(data.token);
+                    sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ token: data.token, user: currentUser }));
+                }
+                setCpForm({ oldPassword: '', newPassword: '', confirmPassword: '' });
+                setCpStatus({ error: '', success: 'Kata sandi berhasil diperbarui!' });
+            } else {
+                setCpStatus({ error: data.message || 'Gagal mengganti kata sandi.', success: '' });
+            }
+        } catch {
+            setCpStatus({ error: 'Koneksi gagal.', success: '' });
+        } finally {
+            setIsChangingPass(false);
+        }
+    };
+
+    const handleLogout = async () => {
+        if (!confirm('Yakin keluar dari Area Kurir?')) return;
+        try {
+            await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'logout', token })
+            });
+        } catch {}
+        forceLogout('');
+    };
+
+    // === UPDATE STATUS PENGIRIMAN ===
     const handleUpdateKirim = async (orderId, statusPengiriman) => {
         const pesanKonfirmasi = statusPengiriman === 'DIKIRIM'
             ? `Ambil dan mulai kirim pesanan ${orderId}?`
@@ -134,11 +329,15 @@ export default function KurirDashboard() {
             const res = await fetch('/api/gas', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: 'updateStatusPengiriman', orderId, statusPengiriman, pin })
+                body: JSON.stringify({ action: 'updateStatusPengiriman', orderId, statusPengiriman, token })
             });
             const data = await res.json();
+            if (data.unauthorized) {
+                forceLogout('Sesi berakhir. Silakan login kembali.');
+                return;
+            }
             if (data.result === 'success') {
-                await fetchPesanan(pin, { silent: true });
+                await fetchPesanan(token, { silent: true });
             } else {
                 alert(data.message || 'Gagal memperbarui status.');
             }
@@ -149,7 +348,7 @@ export default function KurirDashboard() {
         }
     };
 
-    // === FILTER TAB STATUS + KLOTER & PENGELOMPOKAN HARIAN ===
+    // === FILTER & GROUPING ===
     const pesananAktif = pesananData.filter(item => normalizeStatusKirim(item.StatusPengiriman) !== 'SELESAI');
     const pesananSelesai = pesananData.filter(item => normalizeStatusKirim(item.StatusPengiriman) === 'SELESAI');
     const sumberTab = tabStatus === 'aktif' ? pesananAktif : pesananSelesai;
@@ -173,31 +372,137 @@ export default function KurirDashboard() {
         return acc;
     }, {});
 
-    // === RENDER LAYAR LOGIN ===
+    // === RENDER LAYAR LOGIN & LUPA SANDI ===
     if (!isLoggedIn) {
         return (
-            <div className="flex h-screen w-full items-center justify-center p-4 bg-bvcream">
-                <form onSubmit={handleLogin} className="bg-white border-4 border-bvblack shadow-brutal-lg p-8 md:p-10 w-full max-w-sm text-center">
-                    <div className="text-6xl mb-4">🛵</div>
+            <div className="flex min-h-screen w-full items-center justify-center p-4 bg-bvcream">
+                <div className="bg-white border-4 border-bvblack shadow-brutal-lg p-8 md:p-10 w-full max-w-sm text-center">
+                    <div className="text-6xl mb-3">🛵</div>
                     <h1 className="text-4xl font-display text-bvblack mb-2 uppercase">KURIR AREA</h1>
-                    <p className="font-bold text-gray-500 mb-8 uppercase">Masukkan PIN Kurir</p>
-                    <input
-                        type="password"
-                        required
-                        value={pin}
-                        onChange={e => setPin(e.target.value)}
-                        placeholder="PIN KURIR"
-                        className="w-full border-4 border-bvblack p-4 mb-4 text-center tracking-widest text-xl font-bold focus:outline-none bg-bvcream shadow-[4px_4px_0_0_#111]"
-                    />
-                    <button
-                        type="submit"
-                        disabled={isVerifying}
-                        className="bg-bvblack text-white border-4 border-bvblack p-4 font-display text-xl w-full uppercase shadow-[4px_4px_0_0_#111] hover:bg-bvred hover:translate-x-1 hover:translate-y-1 transition-all disabled:opacity-50"
-                    >
-                        {isVerifying ? 'MEMERIKSA...' : 'MASUK'}
-                    </button>
-                    {loginError && <p className="text-bvred mt-4 font-bold uppercase">{loginError}</p>}
-                </form>
+                    <p className="font-bold text-gray-500 mb-6 uppercase text-xs">
+                        {authMode === 'login' && 'MASUK DENGAN AKUN KURIR'}
+                        {authMode === 'forgot-email' && 'LUPA KATA SANDI • KIRIM OTP'}
+                        {authMode === 'forgot-otp' && 'VERIFIKASI OTP & SANDI BARU'}
+                    </p>
+
+                    {authInfo && (
+                        <div className="bg-green-200 border-2 border-bvblack p-3 mb-4 text-xs font-bold uppercase text-bvblack">
+                            ✓ {authInfo}
+                        </div>
+                    )}
+                    {authError && (
+                        <div className="bg-bvred text-white border-2 border-bvblack p-3 mb-4 text-xs font-bold uppercase">
+                            ⚠️ {authError}
+                        </div>
+                    )}
+
+                    {authMode === 'login' && (
+                        <form onSubmit={handleLogin} className="space-y-4">
+                            <input
+                                type="text"
+                                required
+                                value={username}
+                                onChange={e => setUsername(e.target.value)}
+                                placeholder="USERNAME / EMAIL"
+                                className="w-full border-4 border-bvblack p-3.5 text-sm font-bold focus:outline-none bg-bvcream focus:bg-white shadow-[4px_4px_0_0_#111]"
+                            />
+                            <input
+                                type="password"
+                                required
+                                value={password}
+                                onChange={e => setPassword(e.target.value)}
+                                placeholder="KATA SANDI"
+                                className="w-full border-4 border-bvblack p-3.5 text-sm font-bold focus:outline-none bg-bvcream focus:bg-white shadow-[4px_4px_0_0_#111]"
+                            />
+                            <button
+                                type="submit"
+                                disabled={isAuthLoading}
+                                className="bg-bvblack text-white border-4 border-bvblack p-4 font-display text-xl w-full uppercase shadow-[4px_4px_0_0_#111] hover:bg-bvred hover:translate-x-1 hover:translate-y-1 transition-all disabled:opacity-50"
+                            >
+                                {isAuthLoading ? 'MEMERIKSA...' : 'MASUK'}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => { setAuthMode('forgot-email'); setAuthError(''); setAuthInfo(''); }}
+                                className="text-xs font-bold uppercase underline hover:text-bvred pt-1"
+                            >
+                                Lupa Kata Sandi?
+                            </button>
+                        </form>
+                    )}
+
+                    {authMode === 'forgot-email' && (
+                        <form onSubmit={handleRequestReset} className="space-y-4">
+                            <input
+                                type="email"
+                                required
+                                value={resetEmail}
+                                onChange={e => setResetEmail(e.target.value)}
+                                placeholder="EMAIL KURIR TERDAFTAR"
+                                className="w-full border-4 border-bvblack p-3.5 text-sm font-bold focus:outline-none bg-bvcream focus:bg-white shadow-[4px_4px_0_0_#111]"
+                            />
+                            <button
+                                type="submit"
+                                disabled={isAuthLoading}
+                                className="bg-bvyellow text-bvblack border-4 border-bvblack p-3.5 font-display text-base w-full uppercase shadow-[4px_4px_0_0_#111] hover:bg-bvblack hover:text-white transition-all disabled:opacity-50"
+                            >
+                                {isAuthLoading ? 'MENGIRIM OTP...' : 'KIRIM KODE OTP KE EMAIL'}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => { setAuthMode('login'); setAuthError(''); setAuthInfo(''); }}
+                                className="text-xs font-bold uppercase underline hover:text-bvred"
+                            >
+                                ← Kembali ke Login
+                            </button>
+                        </form>
+                    )}
+
+                    {authMode === 'forgot-otp' && (
+                        <form onSubmit={handleConfirmReset} className="space-y-3">
+                            <input
+                                type="text"
+                                required
+                                value={resetOtp}
+                                onChange={e => setResetOtp(e.target.value)}
+                                placeholder="KODE OTP 6 DIGIT"
+                                className="w-full border-4 border-bvblack p-3 text-center tracking-widest text-base font-bold focus:outline-none bg-bvcream focus:bg-white"
+                            />
+                            <input
+                                type="password"
+                                required
+                                minLength={6}
+                                value={resetNewPass}
+                                onChange={e => setResetNewPass(e.target.value)}
+                                placeholder="KATA SANDI BARU (MIN 6 KARAKTER)"
+                                className="w-full border-4 border-bvblack p-3 text-sm font-bold focus:outline-none bg-bvcream focus:bg-white"
+                            />
+                            <input
+                                type="password"
+                                required
+                                minLength={6}
+                                value={resetConfirmPass}
+                                onChange={e => setResetConfirmPass(e.target.value)}
+                                placeholder="ULANGI KATA SANDI BARU"
+                                className="w-full border-4 border-bvblack p-3 text-sm font-bold focus:outline-none bg-bvcream focus:bg-white"
+                            />
+                            <button
+                                type="submit"
+                                disabled={isAuthLoading}
+                                className="bg-bvred text-white border-4 border-bvblack p-3.5 font-display text-base w-full uppercase shadow-[4px_4px_0_0_#111] hover:bg-bvblack transition-all disabled:opacity-50"
+                            >
+                                {isAuthLoading ? 'MENYIMPAN...' : 'RESET KATA SANDI'}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => { setAuthMode('login'); setAuthError(''); setAuthInfo(''); }}
+                                className="text-xs font-bold uppercase underline hover:text-bvred"
+                            >
+                                ← Kembali ke Login
+                            </button>
+                        </form>
+                    )}
+                </div>
             </div>
         );
     }
@@ -211,16 +516,34 @@ export default function KurirDashboard() {
                 <header className="bg-bvyellow border-4 border-bvblack shadow-brutal p-6 mb-6 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                     <div>
                         <h1 className="text-3xl font-display uppercase">🛵 LIST PENGIRIMAN</h1>
-                        <p className="text-sm font-bold mt-1 uppercase">Khusus Pesanan Lunas • Auto-Sync 30 Detik</p>
+                        <p className="text-sm font-bold mt-1 uppercase">
+                            Kurir: {currentUser?.username || 'Kurir'} • Auto-Sync 30 Detik
+                        </p>
                     </div>
-                    <button
-                        type="button"
-                        disabled={loadingData || isRefreshing}
-                        onClick={() => fetchPesanan(pin, { silent: pesananData.length > 0 })}
-                        className="bg-white border-4 border-bvblack px-6 py-3 font-display uppercase shadow-[4px_4px_0_0_#111] hover:bg-bvblack hover:text-white transition-colors shrink-0 disabled:opacity-50"
-                    >
-                        {loadingData || isRefreshing ? '⏳ MENYEGARKAN...' : '🔄 REFRESH'}
-                    </button>
+                    <div className="flex flex-wrap gap-2 shrink-0">
+                        <button
+                            type="button"
+                            disabled={loadingData || isRefreshing}
+                            onClick={() => fetchPesanan(token, { silent: pesananData.length > 0 })}
+                            className="bg-white border-4 border-bvblack px-4 py-2.5 text-sm font-display uppercase shadow-[3px_3px_0_0_#111] hover:bg-bvblack hover:text-white transition-colors disabled:opacity-50"
+                        >
+                            {loadingData || isRefreshing ? '⏳...' : '🔄 REFRESH'}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => { setCpStatus({ error: '', success: '' }); setShowPasswordModal(true); }}
+                            className="bg-bvcream border-4 border-bvblack px-3 py-2.5 text-xs font-display uppercase shadow-[3px_3px_0_0_#111] hover:bg-bvblack hover:text-white transition-colors"
+                        >
+                            🔑 SANDI
+                        </button>
+                        <button
+                            type="button"
+                            onClick={handleLogout}
+                            className="bg-bvred text-white border-4 border-bvblack px-3 py-2.5 text-xs font-display uppercase shadow-[3px_3px_0_0_#111] hover:bg-bvblack transition-colors"
+                        >
+                            🚪 KELUAR
+                        </button>
+                    </div>
                 </header>
 
                 {/* Tab Tugas Aktif vs Riwayat Selesai */}
@@ -285,12 +608,10 @@ export default function KurirDashboard() {
                     ) : (
                         Object.entries(groupedByDate).map(([tgl, pesananHarian]) => (
                             <div key={tgl} className="relative">
-                                {/* Header Tanggal */}
                                 <div className="inline-block bg-bvblack text-white font-display text-xl md:text-2xl uppercase px-6 py-3 border-4 border-bvblack shadow-[4px_4px_0_0_#FF2A2A] mb-6 transform -rotate-1">
                                     📅 {tgl} ({pesananHarian.length})
                                 </div>
 
-                                {/* Kartu Pesanan */}
                                 <div className="space-y-6">
                                     {pesananHarian.map((item, i) => {
                                         const { alamatTampil, mapsUrl, hasGps } = parseAlamatMaps(item.Alamat);
@@ -354,7 +675,6 @@ export default function KurirDashboard() {
                                                 </div>
 
                                                 <div className="w-full md:w-56 flex flex-col gap-3 shrink-0">
-                                                    {/* Aksi Status Utama di Paling Atas */}
                                                     {item.OrderID && statusKirim === 'DIPROSES' && (
                                                         <div className="bg-gray-200 text-gray-700 border-4 border-bvblack px-4 py-3 font-display text-xs uppercase text-center">
                                                             ⏳ TUNGGU ADMIN KEMAS
@@ -419,6 +739,28 @@ export default function KurirDashboard() {
                 </div>
 
             </div>
+
+            {/* Modal Ganti Kata Sandi Kurir */}
+            {showPasswordModal && (
+                <div className="fixed inset-0 bg-bvblack/75 z-50 flex items-center justify-center p-4" onClick={() => setShowPasswordModal(false)}>
+                    <div className="bg-white border-4 border-bvblack shadow-brutal-lg p-6 w-full max-w-md" onClick={e => e.stopPropagation()}>
+                        <h3 className="text-2xl font-display uppercase mb-4">🔑 GANTI KATA SANDI</h3>
+                        {cpStatus.error && <div className="bg-bvred text-white border-2 border-bvblack p-2.5 mb-3 text-xs font-bold uppercase">⚠️ {cpStatus.error}</div>}
+                        {cpStatus.success && <div className="bg-green-200 text-bvblack border-2 border-bvblack p-2.5 mb-3 text-xs font-bold uppercase">✓ {cpStatus.success}</div>}
+                        <form onSubmit={handleChangePassword} className="space-y-3 font-bold">
+                            <input type="password" required placeholder="KATA SANDI LAMA" value={cpForm.oldPassword} onChange={e => setCpForm({ ...cpForm, oldPassword: e.target.value })} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none text-sm" />
+                            <input type="password" required minLength={6} placeholder="KATA SANDI BARU (MIN 6 KARAKTER)" value={cpForm.newPassword} onChange={e => setCpForm({ ...cpForm, newPassword: e.target.value })} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none text-sm" />
+                            <input type="password" required minLength={6} placeholder="ULANGI KATA SANDI BARU" value={cpForm.confirmPassword} onChange={e => setCpForm({ ...cpForm, confirmPassword: e.target.value })} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none text-sm" />
+                            <div className="flex gap-3 pt-2">
+                                <button type="button" onClick={() => setShowPasswordModal(false)} className="flex-1 border-4 border-bvblack p-3 text-sm hover:bg-bvcream">TUTUP</button>
+                                <button type="submit" disabled={isChangingPass} className="flex-1 bg-bvred text-white border-4 border-bvblack p-3 font-display text-sm uppercase hover:bg-bvblack disabled:opacity-50">
+                                    {isChangingPass ? 'MENYIMPAN...' : 'PERBARUI'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }

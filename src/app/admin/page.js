@@ -1,6 +1,8 @@
 "use client";
 import { useState, useEffect, useCallback } from 'react';
 
+const AUTH_STORAGE_KEY = 'mieJebewAdminAuth';
+
 const STATUS_KIRIM_META = {
     DIPROSES: { label: '🍳 DIPROSES', cls: 'bg-white text-bvblack' },
     DIKEMAS: { label: '📦 DIKEMAS', cls: 'bg-bvyellow text-bvblack' },
@@ -45,11 +47,28 @@ const getBuktiCandidates = (url) => {
 };
 
 export default function AdminDashboard() {
-    // State Login
-    const [pin, setPin] = useState('');
+    // State Autentikasi
+    const [token, setToken] = useState('');
+    const [currentUser, setCurrentUser] = useState(null);
     const [isLoggedIn, setIsLoggedIn] = useState(false);
-    const [loginError, setLoginError] = useState('');
-    const [isVerifying, setIsVerifying] = useState(false);
+
+    // State Form Login & Lupa Sandi
+    const [authMode, setAuthMode] = useState('login'); // 'login' | 'forgot-email' | 'forgot-otp'
+    const [username, setUsername] = useState('');
+    const [password, setPassword] = useState('');
+    const [resetEmail, setResetEmail] = useState('');
+    const [resetOtp, setResetOtp] = useState('');
+    const [resetNewPass, setResetNewPass] = useState('');
+    const [resetConfirmPass, setResetConfirmPass] = useState('');
+    const [authError, setAuthError] = useState('');
+    const [authInfo, setAuthInfo] = useState('');
+    const [isAuthLoading, setIsAuthLoading] = useState(false);
+
+    // State Modal Ganti Sandi
+    const [showPasswordModal, setShowPasswordModal] = useState(false);
+    const [cpForm, setCpForm] = useState({ oldPassword: '', newPassword: '', confirmPassword: '' });
+    const [cpStatus, setCpStatus] = useState({ error: '', success: '' });
+    const [isChangingPass, setIsChangingPass] = useState(false);
 
     // State Data
     const [view, setView] = useState('overview');
@@ -93,19 +112,36 @@ export default function AdminDashboard() {
         return String(url).trim();
     };
 
-    // === 1. FUNGSI LOGIN & FETCH (MENDUKUNG SILENT REFRESH) ===
-    const fetchData = useCallback(async (pinAdmin, { silent = false } = {}) => {
-        const activePin = pinAdmin ?? pin;
-        if (!activePin) return;
+    const forceLogout = useCallback((pesan = '') => {
+        sessionStorage.removeItem(AUTH_STORAGE_KEY);
+        setToken('');
+        setCurrentUser(null);
+        setIsLoggedIn(false);
+        setPesananData([]);
+        setSelectedBukti(null);
+        setShowPasswordModal(false);
+        setAuthMode('login');
+        if (pesan) setAuthError(pesan);
+    }, []);
+
+    // === 1. FETCH DATA ===
+    const fetchData = useCallback(async (activeToken, { silent = false } = {}) => {
+        const usedToken = activeToken ?? token;
+        if (!usedToken) return;
 
         if (silent) setIsRefreshing(true);
         else setLoadingData(true);
 
         try {
             const [resPesanan, resMenu] = await Promise.all([
-                fetch(`/api/gas?action=getPesanan&pin=${encodeURIComponent(activePin)}`).then(r => r.json()),
+                fetch(`/api/gas?action=getPesanan&token=${encodeURIComponent(usedToken)}`).then(r => r.json()),
                 fetch('/api/gas?action=getMenu').then(r => r.json())
             ]);
+
+            if (resPesanan.unauthorized) {
+                forceLogout('Sesi Anda telah berakhir. Silakan login kembali.');
+                return;
+            }
 
             if (resPesanan.result === 'success' && Array.isArray(resPesanan.data)) {
                 setPesananData([...resPesanan.data].reverse());
@@ -123,44 +159,203 @@ export default function AdminDashboard() {
             setLoadingData(false);
             setIsRefreshing(false);
         }
-    }, [pin]);
+    }, [token, forceLogout]);
 
-    // Auto-polling tiap 30 detik saat admin login agar bukti QRIS & status kurir langsung terbarui
+    // Pulihkan sesi dari sessionStorage saat tab dimuat ulang
     useEffect(() => {
-        if (!isLoggedIn || !pin) return;
+        try {
+            const saved = JSON.parse(sessionStorage.getItem(AUTH_STORAGE_KEY) || 'null');
+            if (saved && saved.token && saved.user) {
+                setToken(saved.token);
+                setCurrentUser(saved.user);
+                setIsLoggedIn(true);
+                fetchData(saved.token);
+            }
+        } catch {
+            sessionStorage.removeItem(AUTH_STORAGE_KEY);
+        }
+    }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // Auto-polling 30 detik saat admin login
+    useEffect(() => {
+        if (!isLoggedIn || !token) return;
         const poller = setInterval(() => {
-            fetchData(pin, { silent: true });
+            fetchData(token, { silent: true });
         }, 30000);
         return () => clearInterval(poller);
-    }, [isLoggedIn, pin, fetchData]);
+    }, [isLoggedIn, token, fetchData]);
 
-    // Reset state fallback gambar setiap kali modal bukti dibuka untuk pesanan lain
     useEffect(() => {
         setBuktiSrcIndex(0);
         setBuktiGagalLoad(false);
     }, [selectedBukti]);
 
+    // === 2. HANDLER AUTENTIKASI ===
     const handleLogin = async (e) => {
         e.preventDefault();
-        setIsVerifying(true);
-        setLoginError('');
+        setIsAuthLoading(true);
+        setAuthError('');
+        setAuthInfo('');
         try {
-            const res = await fetch(`/api/gas?action=loginAdmin&pin=${encodeURIComponent(pin)}`);
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'login',
+                    username: username.trim(),
+                    password,
+                    role: 'ADMIN'
+                })
+            });
             const data = await res.json();
-            if (data.result === 'success') {
+            if (data.result === 'success' && data.token) {
+                setToken(data.token);
+                setCurrentUser(data.user);
                 setIsLoggedIn(true);
-                fetchData(pin);
+                setPassword('');
+                sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ token: data.token, user: data.user }));
+                fetchData(data.token);
             } else {
-                setLoginError('PIN SALAH!');
+                setAuthError(data.message || 'Username atau kata sandi salah!');
             }
         } catch {
-            setLoginError('Koneksi Gagal!');
+            setAuthError('Koneksi gagal! Periksa internet Anda.');
         } finally {
-            setIsVerifying(false);
+            setIsAuthLoading(false);
         }
     };
 
-    // === 2. FUNGSI CRUD MENU ===
+    const handleRequestReset = async (e) => {
+        e.preventDefault();
+        setIsAuthLoading(true);
+        setAuthError('');
+        setAuthInfo('');
+        try {
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'requestResetPassword',
+                    email: resetEmail.trim(),
+                    role: 'ADMIN'
+                })
+            });
+            const data = await res.json();
+            if (data.result === 'success') {
+                setAuthInfo(data.message || 'Kode OTP dikirim ke email Anda.');
+                setAuthMode('forgot-otp');
+            } else {
+                setAuthError(data.message || 'Gagal mengirim OTP.');
+            }
+        } catch {
+            setAuthError('Koneksi gagal saat meminta OTP.');
+        } finally {
+            setIsAuthLoading(false);
+        }
+    };
+
+    const handleConfirmReset = async (e) => {
+        e.preventDefault();
+        setAuthError('');
+        setAuthInfo('');
+        if (resetNewPass.length < 6) {
+            setAuthError('Kata sandi baru minimal 6 karakter.');
+            return;
+        }
+        if (resetNewPass !== resetConfirmPass) {
+            setAuthError('Konfirmasi kata sandi tidak cocok.');
+            return;
+        }
+
+        setIsAuthLoading(true);
+        try {
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'confirmResetPassword',
+                    email: resetEmail.trim(),
+                    otp: resetOtp.trim(),
+                    newPassword: resetNewPass,
+                    role: 'ADMIN'
+                })
+            });
+            const data = await res.json();
+            if (data.result === 'success') {
+                setAuthInfo('Kata sandi berhasil direset! Silakan login dengan sandi baru.');
+                setResetOtp('');
+                setResetNewPass('');
+                setResetConfirmPass('');
+                setAuthMode('login');
+            } else {
+                setAuthError(data.message || 'Gagal mereset kata sandi.');
+            }
+        } catch {
+            setAuthError('Koneksi gagal saat verifikasi OTP.');
+        } finally {
+            setIsAuthLoading(false);
+        }
+    };
+
+    const handleChangePassword = async (e) => {
+        e.preventDefault();
+        setCpStatus({ error: '', success: '' });
+        if (cpForm.newPassword.length < 6) {
+            setCpStatus({ error: 'Kata sandi baru minimal 6 karakter.', success: '' });
+            return;
+        }
+        if (cpForm.newPassword !== cpForm.confirmPassword) {
+            setCpStatus({ error: 'Konfirmasi kata sandi tidak cocok.', success: '' });
+            return;
+        }
+
+        setIsChangingPass(true);
+        try {
+            const res = await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'changePassword',
+                    token,
+                    oldPassword: cpForm.oldPassword,
+                    newPassword: cpForm.newPassword
+                })
+            });
+            const data = await res.json();
+            if (data.unauthorized) {
+                forceLogout('Sesi berakhir. Silakan login kembali.');
+                return;
+            }
+            if (data.result === 'success') {
+                if (data.token) {
+                    setToken(data.token);
+                    sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ token: data.token, user: currentUser }));
+                }
+                setCpForm({ oldPassword: '', newPassword: '', confirmPassword: '' });
+                setCpStatus({ error: '', success: 'Kata sandi berhasil diperbarui!' });
+            } else {
+                setCpStatus({ error: data.message || 'Gagal mengganti kata sandi.', success: '' });
+            }
+        } catch {
+            setCpStatus({ error: 'Koneksi gagal.', success: '' });
+        } finally {
+            setIsChangingPass(false);
+        }
+    };
+
+    const handleLogout = async () => {
+        if (!confirm('Yakin keluar dari Dashboard Admin?')) return;
+        try {
+            await fetch('/api/gas', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'logout', token })
+            });
+        } catch {}
+        forceLogout('');
+    };
+
+    // === 3. FUNGSI CRUD MENU ===
     const simpanMenu = async (e) => {
         e.preventDefault();
         setIsSaving(true);
@@ -174,13 +369,14 @@ export default function AdminDashboard() {
                     id: editId,
                     ...formMenu,
                     gambar: finalImgUrl,
-                    pin
+                    token
                 })
             });
             const data = await res.json();
+            if (data.unauthorized) { forceLogout('Sesi berakhir.'); return; }
             if (data.result === 'success') {
                 setShowModal(false);
-                await fetchData(pin, { silent: true });
+                await fetchData(token, { silent: true });
             } else {
                 alert(data.message || 'Gagal menyimpan menu!');
             }
@@ -197,11 +393,12 @@ export default function AdminDashboard() {
             const res = await fetch('/api/gas', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: 'deleteMenu', id, pin })
+                body: JSON.stringify({ action: 'deleteMenu', id, token })
             });
             const data = await res.json();
+            if (data.unauthorized) { forceLogout('Sesi berakhir.'); return; }
             if (data.result === 'success') {
-                await fetchData(pin, { silent: true });
+                await fetchData(token, { silent: true });
             } else {
                 alert(data.message || 'Gagal menghapus menu!');
             }
@@ -228,7 +425,7 @@ export default function AdminDashboard() {
         setShowModal(true);
     };
 
-    // === 3. VERIFIKASI PEMBAYARAN, STATUS KIRIM & HAPUS PESANAN ===
+    // === 4. VERIFIKASI PEMBAYARAN, STATUS KIRIM & HAPUS PESANAN ===
     const handleVerifikasi = async (orderId, statusBaru) => {
         const pesan = statusBaru === 'BERHASIL'
             ? `Terima pembayaran untuk ${orderId}? Pesanan akan masuk ke Dashboard Kurir.`
@@ -240,12 +437,13 @@ export default function AdminDashboard() {
             const res = await fetch('/api/gas', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: 'updateStatusPesanan', orderId, statusBaru, pin })
+                body: JSON.stringify({ action: 'updateStatusPesanan', orderId, statusBaru, token })
             });
             const data = await res.json();
+            if (data.unauthorized) { forceLogout('Sesi berakhir.'); return; }
             if (data.result === 'success') {
                 setSelectedBukti(null);
-                await fetchData(pin, { silent: true });
+                await fetchData(token, { silent: true });
             } else {
                 alert(data.message || 'Gagal memperbarui status.');
             }
@@ -262,11 +460,12 @@ export default function AdminDashboard() {
             const res = await fetch('/api/gas', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: 'updateStatusPengiriman', orderId, statusPengiriman, pin })
+                body: JSON.stringify({ action: 'updateStatusPengiriman', orderId, statusPengiriman, token })
             });
             const data = await res.json();
+            if (data.unauthorized) { forceLogout('Sesi berakhir.'); return; }
             if (data.result === 'success') {
-                await fetchData(pin, { silent: true });
+                await fetchData(token, { silent: true });
             } else {
                 alert(data.message || 'Gagal memperbarui status pengiriman.');
             }
@@ -296,12 +495,13 @@ export default function AdminDashboard() {
                     orderId: p.OrderID || '',
                     timestamp: p.Timestamp,
                     nama: p.NamaPemesan,
-                    pin
+                    token
                 })
             });
             const data = await res.json();
+            if (data.unauthorized) { forceLogout('Sesi berakhir.'); return; }
             if (data.result === 'success') {
-                await fetchData(pin, { silent: true });
+                await fetchData(token, { silent: true });
             } else {
                 alert(data.message || 'Gagal menghapus pesanan.');
             }
@@ -312,7 +512,7 @@ export default function AdminDashboard() {
         }
     };
 
-    // === 4. KALKULASI DASHBOARD UMUM ===
+    // === 5. KALKULASI DASHBOARD & LAPORAN ===
     const isLunas = (status) => normalizeStatusBayar(status) === 'BERHASIL';
     const pesananLunas = pesananData.filter(p => isLunas(p.Status));
     const pesananPerluVerifikasi = pesananData.filter(p => normalizeStatusBayar(p.Status) === 'MENUNGGU_VERIFIKASI');
@@ -336,7 +536,6 @@ export default function AdminDashboard() {
         return acc;
     }, {});
 
-    // === 5. LOGIKA FILTER LAPORAN & CETAK PDF (KHUSUS LUNAS) ===
     const availableYears = [...new Set(pesananLunas.map(p => {
         const d = new Date(p.Timestamp);
         return Number.isNaN(d.getTime()) ? null : d.getFullYear();
@@ -387,10 +586,7 @@ export default function AdminDashboard() {
         let bestMenu = '-';
         let maxQty = 0;
         for (const [name, qty] of Object.entries(menuCount)) {
-            if (qty > maxQty) {
-                maxQty = qty;
-                bestMenu = name;
-            }
+            if (qty > maxQty) { maxQty = qty; bestMenu = name; }
         }
 
         let tbodyHtml = '';
@@ -505,7 +701,6 @@ export default function AdminDashboard() {
         }
 
         const csvRows = ['Timestamp,OrderID,Nama Pemesan,No HP,Alamat,Detail Pesanan,Kloter,Status Pengiriman,Total Harga'];
-
         pesananLaporanFiltered.forEach(row => {
             const esc = (val) => `"${String(val || '').replace(/"/g, '""')}"`;
             const noHpAman = row.NoHp ? `="${String(row.NoHp).replace(/"/g, '')}"` : '"-"';
@@ -536,35 +731,142 @@ export default function AdminDashboard() {
         URL.revokeObjectURL(url);
     };
 
-    // === RENDER LAYAR LOGIN ===
+    // === RENDER LAYAR LOGIN & LUPA KATA SANDI ===
     if (!isLoggedIn) {
         return (
-            <div className="flex h-screen w-full items-center justify-center p-4 bg-bvcream">
-                <form onSubmit={handleLogin} className="bg-white border-4 border-bvblack shadow-brutal-lg p-8 md:p-10 w-full max-w-sm text-center">
-                    <h1 className="text-4xl font-display text-bvblack mb-2 uppercase">ADMIN <span className="text-bvred">MIE JEBEW.</span></h1>
-                    <p className="font-bold text-gray-500 mb-8">AREA TERBATAS</p>
-                    <input
-                        type="password"
-                        required
-                        value={pin}
-                        onChange={e => setPin(e.target.value)}
-                        placeholder="MASUKKAN PIN"
-                        className="w-full border-4 border-bvblack p-4 mb-4 text-center tracking-widest text-xl font-bold focus:outline-none bg-bvcream shadow-[4px_4px_0_0_#111]"
-                    />
-                    <button
-                        type="submit"
-                        disabled={isVerifying}
-                        className="bg-bvred text-white border-4 border-bvblack p-4 font-display text-xl w-full uppercase shadow-[4px_4px_0_0_#111] hover:translate-x-1 hover:translate-y-1 transition-all disabled:opacity-50"
-                    >
-                        {isVerifying ? 'MEMERIKSA...' : 'LOGIN'}
-                    </button>
-                    {loginError && <p className="text-bvred mt-4 font-bold uppercase">{loginError}</p>}
-                </form>
+            <div className="flex min-h-screen w-full items-center justify-center p-4 bg-bvcream">
+                <div className="bg-white border-4 border-bvblack shadow-brutal-lg p-8 md:p-10 w-full max-w-sm text-center">
+                    <h1 className="text-4xl font-display text-bvblack mb-2 uppercase">
+                        ADMIN <span className="text-bvred">MIE JEBEW.</span>
+                    </h1>
+                    <p className="font-bold text-gray-500 mb-6 uppercase text-xs">
+                        {authMode === 'login' && 'AREA TERBATAS • LOGIN AKUN'}
+                        {authMode === 'forgot-email' && 'LUPA KATA SANDI • KIRIM OTP'}
+                        {authMode === 'forgot-otp' && 'VERIFIKASI OTP & SANDI BARU'}
+                    </p>
+
+                    {authInfo && (
+                        <div className="bg-green-200 border-2 border-bvblack p-3 mb-4 text-xs font-bold uppercase text-bvblack">
+                            ✓ {authInfo}
+                        </div>
+                    )}
+                    {authError && (
+                        <div className="bg-bvred text-white border-2 border-bvblack p-3 mb-4 text-xs font-bold uppercase">
+                            ⚠️ {authError}
+                        </div>
+                    )}
+
+                    {authMode === 'login' && (
+                        <form onSubmit={handleLogin} className="space-y-4">
+                            <input
+                                type="text"
+                                required
+                                value={username}
+                                onChange={e => setUsername(e.target.value)}
+                                placeholder="USERNAME / EMAIL"
+                                className="w-full border-4 border-bvblack p-3.5 text-sm font-bold focus:outline-none bg-bvcream focus:bg-white shadow-[4px_4px_0_0_#111]"
+                            />
+                            <input
+                                type="password"
+                                required
+                                value={password}
+                                onChange={e => setPassword(e.target.value)}
+                                placeholder="KATA SANDI"
+                                className="w-full border-4 border-bvblack p-3.5 text-sm font-bold focus:outline-none bg-bvcream focus:bg-white shadow-[4px_4px_0_0_#111]"
+                            />
+                            <button
+                                type="submit"
+                                disabled={isAuthLoading}
+                                className="bg-bvred text-white border-4 border-bvblack p-4 font-display text-xl w-full uppercase shadow-[4px_4px_0_0_#111] hover:translate-x-1 hover:translate-y-1 transition-all disabled:opacity-50"
+                            >
+                                {isAuthLoading ? 'MEMERIKSA...' : 'LOGIN'}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => { setAuthMode('forgot-email'); setAuthError(''); setAuthInfo(''); }}
+                                className="text-xs font-bold uppercase underline hover:text-bvred pt-1"
+                            >
+                                Lupa Kata Sandi?
+                            </button>
+                        </form>
+                    )}
+
+                    {authMode === 'forgot-email' && (
+                        <form onSubmit={handleRequestReset} className="space-y-4">
+                            <input
+                                type="email"
+                                required
+                                value={resetEmail}
+                                onChange={e => setResetEmail(e.target.value)}
+                                placeholder="EMAIL ADMIN TERDAFTAR"
+                                className="w-full border-4 border-bvblack p-3.5 text-sm font-bold focus:outline-none bg-bvcream focus:bg-white shadow-[4px_4px_0_0_#111]"
+                            />
+                            <button
+                                type="submit"
+                                disabled={isAuthLoading}
+                                className="bg-bvyellow text-bvblack border-4 border-bvblack p-3.5 font-display text-base w-full uppercase shadow-[4px_4px_0_0_#111] hover:bg-bvblack hover:text-white transition-all disabled:opacity-50"
+                            >
+                                {isAuthLoading ? 'MENGIRIM OTP...' : 'KIRIM KODE OTP KE EMAIL'}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => { setAuthMode('login'); setAuthError(''); setAuthInfo(''); }}
+                                className="text-xs font-bold uppercase underline hover:text-bvred"
+                            >
+                                ← Kembali ke Login
+                            </button>
+                        </form>
+                    )}
+
+                    {authMode === 'forgot-otp' && (
+                        <form onSubmit={handleConfirmReset} className="space-y-3">
+                            <input
+                                type="text"
+                                required
+                                value={resetOtp}
+                                onChange={e => setResetOtp(e.target.value)}
+                                placeholder="KODE OTP 6 DIGIT"
+                                className="w-full border-4 border-bvblack p-3 text-center tracking-widest text-base font-bold focus:outline-none bg-bvcream focus:bg-white"
+                            />
+                            <input
+                                type="password"
+                                required
+                                minLength={6}
+                                value={resetNewPass}
+                                onChange={e => setResetNewPass(e.target.value)}
+                                placeholder="KATA SANDI BARU (MIN 6 KARAKTER)"
+                                className="w-full border-4 border-bvblack p-3 text-sm font-bold focus:outline-none bg-bvcream focus:bg-white"
+                            />
+                            <input
+                                type="password"
+                                required
+                                minLength={6}
+                                value={resetConfirmPass}
+                                onChange={e => setResetConfirmPass(e.target.value)}
+                                placeholder="ULANGI KATA SANDI BARU"
+                                className="w-full border-4 border-bvblack p-3 text-sm font-bold focus:outline-none bg-bvcream focus:bg-white"
+                            />
+                            <button
+                                type="submit"
+                                disabled={isAuthLoading}
+                                className="bg-bvred text-white border-4 border-bvblack p-3.5 font-display text-base w-full uppercase shadow-[4px_4px_0_0_#111] hover:bg-bvblack transition-all disabled:opacity-50"
+                            >
+                                {isAuthLoading ? 'MENYIMPAN...' : 'RESET KATA SANDI'}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => { setAuthMode('login'); setAuthError(''); setAuthInfo(''); }}
+                                className="text-xs font-bold uppercase underline hover:text-bvred"
+                            >
+                                ← Kembali ke Login
+                            </button>
+                        </form>
+                    )}
+                </div>
             </div>
         );
     }
 
-    // Persiapkan kandidat URL gambar Drive untuk modal bukti pembayaran
     const buktiCandidates = selectedBukti ? getBuktiCandidates(selectedBukti.url) : [];
     const currentBuktiSrc = buktiCandidates[buktiSrcIndex] || '';
     const selectedDriveId = selectedBukti ? extractDriveId(selectedBukti.url) : null;
@@ -599,24 +901,40 @@ export default function AdminDashboard() {
                         ))}
                     </nav>
                 </div>
-                <div className="p-4 mb-4">
-                    <button onClick={openAddModal} className="w-full bg-bvblack text-white border-4 border-bvblack p-3 font-display uppercase hover:bg-bvyellow hover:text-bvblack transition-colors shadow-[4px_4px_0_0_#111]">+ MENU BARU</button>
+                <div className="p-4 mb-4 space-y-2">
+                    <button onClick={openAddModal} className="w-full bg-bvblack text-white border-4 border-bvblack p-3 font-display uppercase hover:bg-bvyellow hover:text-bvblack transition-colors shadow-[4px_4px_0_0_#111]">
+                        + MENU BARU
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => { setCpStatus({ error: '', success: '' }); setShowPasswordModal(true); setIsSidebarOpen(false); }}
+                        className="w-full bg-bvcream text-bvblack border-4 border-bvblack p-2.5 text-xs font-display uppercase hover:bg-bvyellow transition-colors"
+                    >
+                        🔑 GANTI SANDI
+                    </button>
+                    <button
+                        type="button"
+                        onClick={handleLogout}
+                        className="w-full bg-white text-bvred border-4 border-bvblack p-2.5 text-xs font-display uppercase hover:bg-bvred hover:text-white transition-colors"
+                    >
+                        🚪 KELUAR
+                    </button>
                 </div>
             </aside>
 
             <main className="flex-1 flex flex-col h-screen overflow-hidden">
                 <header className="h-20 bg-white border-b-4 border-bvblack flex items-center justify-between px-6 shrink-0">
                     <button onClick={() => setIsSidebarOpen(true)} className="md:hidden font-display text-xl bg-bvyellow border-2 border-bvblack px-3 py-1 shadow-[2px_2px_0_0_#111]">MENU</button>
-                    <div className="ml-auto font-display text-lg uppercase flex items-center gap-4">
+                    <div className="ml-auto font-display text-lg uppercase flex items-center gap-3">
                         <button
                             type="button"
-                            onClick={() => fetchData(pin, { silent: pesananData.length > 0 })}
+                            onClick={() => fetchData(token, { silent: pesananData.length > 0 })}
                             disabled={loadingData || isRefreshing}
                             className="bg-bvyellow text-bvblack border-2 border-bvblack px-3 py-1.5 text-xs sm:text-sm font-display uppercase shadow-[2px_2px_0_0_#111] hover:bg-bvblack hover:text-white active:translate-x-0.5 active:translate-y-0.5 transition-all disabled:opacity-50"
                         >
                             {loadingData || isRefreshing ? '⏳ MENYEGARKAN...' : '🔄 REFRESH'}
                         </button>
-                        <span className="hidden sm:inline">HALLO, BOSS!</span>
+                        <span className="hidden sm:inline text-sm">HALLO, {currentUser?.username || 'ADMIN'}!</span>
                         <div className="w-10 h-10 bg-bvred border-2 border-bvblack text-white flex items-center justify-center shadow-[2px_2px_0_0_#111]">AD</div>
                     </div>
                 </header>
@@ -725,7 +1043,6 @@ export default function AdminDashboard() {
                                                                     )}
                                                                 </td>
 
-                                                                {/* KOLOM STATUS: BAYAR + PENGIRIMAN (2 ARAH DARI KURIR) */}
                                                                 <td className="px-4 py-3">
                                                                     <div className="flex flex-col gap-1 items-start">
                                                                         <span className={`px-2 py-0.5 border-2 border-bvblack text-[11px] font-display uppercase ${
@@ -745,7 +1062,6 @@ export default function AdminDashboard() {
                                                                     </div>
                                                                 </td>
 
-                                                                {/* KOLOM AKSI */}
                                                                 <td className="px-4 py-3">
                                                                     <div className="flex gap-2 items-center flex-wrap">
                                                                         {(statusTampil === 'MENUNGGU_VERIFIKASI' || statusTampil === 'MENUNGGU_BAYAR') && p.OrderID && (
@@ -769,7 +1085,6 @@ export default function AdminDashboard() {
                                                                             </>
                                                                         )}
 
-                                                                        {/* ADMIN TANDAI DIKEMAS (KIRIM SINYAL KE KURIR) */}
                                                                         {statusTampil === 'BERHASIL' && statusKirim === 'DIPROSES' && p.OrderID && (
                                                                             <button
                                                                                 type="button"
@@ -781,7 +1096,6 @@ export default function AdminDashboard() {
                                                                             </button>
                                                                         )}
 
-                                                                        {/* WA LUNAS */}
                                                                         {statusTampil === 'BERHASIL' && waNumber && (
                                                                             <a
                                                                                 href={`https://wa.me/${waNumber}?text=${encodeURIComponent(waLunasText)}`}
@@ -793,7 +1107,6 @@ export default function AdminDashboard() {
                                                                             </a>
                                                                         )}
 
-                                                                        {/* WA TOLAK (BUKTI TIDAK VALID) */}
                                                                         {statusTampil === 'DITOLAK' && waNumber && (
                                                                             <a
                                                                                 href={`https://wa.me/${waNumber}?text=${encodeURIComponent(waTolakText)}`}
@@ -805,7 +1118,6 @@ export default function AdminDashboard() {
                                                                             </a>
                                                                         )}
 
-                                                                        {/* TOMBOL HAPUS PESANAN */}
                                                                         <button
                                                                             type="button"
                                                                             disabled={verifyingId === deleteLockKey}
@@ -943,13 +1255,14 @@ export default function AdminDashboard() {
                                                         const res = await fetch('/api/gas', {
                                                             method: 'POST',
                                                             headers: { 'Content-Type': 'application/json' },
-                                                            body: JSON.stringify({ action: 'updateStok', id: menu.ID, stokBaru: val, pin })
+                                                            body: JSON.stringify({ action: 'updateStok', id: menu.ID, stokBaru: val, token })
                                                         });
                                                         const data = await res.json();
+                                                        if (data.unauthorized) { forceLogout('Sesi berakhir.'); return; }
                                                         if (data.result !== 'success') {
                                                             alert(data.message || 'Gagal memperbarui stok.');
                                                         }
-                                                        await fetchData(pin, { silent: true });
+                                                        await fetchData(token, { silent: true });
                                                     } catch {
                                                         alert('Koneksi gagal saat memperbarui stok.');
                                                         e.target.value = menu.Stok;
@@ -984,6 +1297,28 @@ export default function AdminDashboard() {
                                 <button type="button" onClick={() => setShowModal(false)} className="flex-1 border-4 border-bvblack p-3 hover:bg-bvcream">BATAL</button>
                                 <button type="submit" disabled={isSaving} className="flex-1 bg-bvred text-white border-4 border-bvblack p-3 font-display uppercase hover:bg-bvblack disabled:opacity-50">
                                     {isSaving ? 'MENYIMPAN...' : 'SIMPAN'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
+
+            {/* Modal Ganti Kata Sandi */}
+            {showPasswordModal && (
+                <div className="fixed inset-0 bg-bvblack/75 z-50 flex items-center justify-center p-4" onClick={() => setShowPasswordModal(false)}>
+                    <div className="bg-white border-4 border-bvblack shadow-brutal-lg p-6 w-full max-w-md" onClick={e => e.stopPropagation()}>
+                        <h3 className="text-2xl font-display uppercase mb-4">🔑 GANTI KATA SANDI</h3>
+                        {cpStatus.error && <div className="bg-bvred text-white border-2 border-bvblack p-2.5 mb-3 text-xs font-bold uppercase">⚠️ {cpStatus.error}</div>}
+                        {cpStatus.success && <div className="bg-green-200 text-bvblack border-2 border-bvblack p-2.5 mb-3 text-xs font-bold uppercase">✓ {cpStatus.success}</div>}
+                        <form onSubmit={handleChangePassword} className="space-y-3 font-bold">
+                            <input type="password" required placeholder="KATA SANDI LAMA" value={cpForm.oldPassword} onChange={e => setCpForm({ ...cpForm, oldPassword: e.target.value })} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none text-sm" />
+                            <input type="password" required minLength={6} placeholder="KATA SANDI BARU (MIN 6 KARAKTER)" value={cpForm.newPassword} onChange={e => setCpForm({ ...cpForm, newPassword: e.target.value })} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none text-sm" />
+                            <input type="password" required minLength={6} placeholder="ULANGI KATA SANDI BARU" value={cpForm.confirmPassword} onChange={e => setCpForm({ ...cpForm, confirmPassword: e.target.value })} className="w-full border-4 border-bvblack p-3 bg-bvcream focus:bg-white outline-none text-sm" />
+                            <div className="flex gap-3 pt-2">
+                                <button type="button" onClick={() => setShowPasswordModal(false)} className="flex-1 border-4 border-bvblack p-3 text-sm hover:bg-bvcream">TUTUP</button>
+                                <button type="submit" disabled={isChangingPass} className="flex-1 bg-bvred text-white border-4 border-bvblack p-3 font-display text-sm uppercase hover:bg-bvblack disabled:opacity-50">
+                                    {isChangingPass ? 'MENYIMPAN...' : 'PERBARUI'}
                                 </button>
                             </div>
                         </form>
